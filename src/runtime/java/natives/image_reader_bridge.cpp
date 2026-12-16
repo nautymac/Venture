@@ -91,6 +91,43 @@ jlong JNICALL buffer_describe(JNIEnv*, jclass, jlong buffer, jint field) {
     default: return buffer;  // getId: unique while the buffer lives
   }
 }
+
+// Whether frames posted to the window reach a consumer (SurfaceTexture,
+// ImageReader, SurfaceView panel): nothing shows the others' pixels.
+jboolean JNICALL surface_consumed(JNIEnv*, jclass, jlong address) {
+  auto window = android::pin_native_window(static_cast<GuestAddr>(address));
+  return window && android::has_window_image_consumer(window.get());
+}
+// A canvas whose only content is one wrapped HardwareBuffer drawn over all of
+// it: the buffer's frame goes to the window without passing through Java.
+jint JNICALL publish_hardware_buffer(JNIEnv*, jclass, jlong address, jlong buffer, jint left, jint top, jint right,
+                                     jint bottom, jint width, jint height, jboolean flip_x, jboolean flip_y,
+                                     jboolean filter) {
+  auto window = android::pin_native_window(static_cast<GuestAddr>(address));
+  if (!window) return -19; // -ENODEV: the Surface was released
+  auto frame = android::hardware_buffer_frame(static_cast<GuestAddr>(buffer));
+  if (!frame) return -95; // -EOPNOTSUPP: not a queue's frame
+  return android::publish_window_copy(window.get(), *frame, {left, top, right, bottom}, width, height, flip_x, flip_y,
+                                      filter);
+}
+// {ARGB...} of a HardwareBuffer's pixels, top row first, or null when the host cannot read them.
+jintArray JNICALL hardware_buffer_pixels(JNIEnv* env, jclass, jlong address) {
+  auto buffer = android::hardware_buffer(static_cast<GuestAddr>(address));
+  if (!buffer || (buffer->desc.format != 1 && buffer->desc.format != 2)) return nullptr;
+  const auto count = std::size_t(buffer->desc.width) * buffer->desc.height;
+  auto frame = android::hardware_buffer_frame(static_cast<GuestAddr>(address));
+  const std::uint8_t* rgba = frame ? frame->rgba.data() : buffer->memory ? g2h<const std::uint8_t>(buffer->memory) : nullptr;
+  if (!rgba || (frame && frame->rgba.size() != count * 4) || count > INT32_MAX) return nullptr;
+  auto result = env->NewIntArray(static_cast<jsize>(count));
+  auto* pixels = result ? static_cast<jint*>(env->GetPrimitiveArrayCritical(result, nullptr)) : nullptr;
+  if (!pixels) return nullptr;
+  const std::uint32_t opaque = buffer->desc.format == 2 ? 0xff000000u : 0;
+  for (std::size_t i = 0; i < count; ++i)
+    pixels[i] = static_cast<jint>(std::uint32_t(rgba[i*4+3]) << 24 | std::uint32_t(rgba[i*4]) << 16 |
+                                  std::uint32_t(rgba[i*4+1]) << 8 | rgba[i*4+2] | opaque);
+  env->ReleasePrimitiveArrayCritical(result, pixels, 0);
+  return result;
+}
 }  // namespace
 
 void register_image_readers(JNIEnv* env) {
@@ -117,6 +154,15 @@ void register_image_readers(JNIEnv* env) {
       METHOD("nativeAcquire", "(J)V", buffer_acquire), METHOD("nativeRelease", "(J)V", buffer_release),
       METHOD("nativeDescribe", "(JI)J", buffer_describe)};
   env->RegisterNatives(cls, buffer_methods, jint(std::size(buffer_methods)));
+  env->DeleteLocalRef(cls);
+  if (env->ExceptionCheck()) return;
+  cls = env->FindClass("com/venture/runtime/NativeHost");
+  if (!cls) return;
+  const JNINativeMethod canvas_methods[]{
+      METHOD("surfaceConsumed", "(J)Z", surface_consumed),
+      METHOD("publishHardwareBuffer", "(JJIIIIIIZZZ)I", publish_hardware_buffer),
+      METHOD("hardwareBufferPixels", "(J)[I", hardware_buffer_pixels)};
+  env->RegisterNatives(cls, canvas_methods, jint(std::size(canvas_methods)));
   env->DeleteLocalRef(cls);
 #undef METHOD
 }

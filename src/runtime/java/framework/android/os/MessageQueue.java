@@ -97,6 +97,9 @@ public final class MessageQueue {
     return messages.stream().anyMatch(
         m -> m.target == h && m.what == what && (object == null || m.obj == object));
   }
+  synchronized boolean has(Handler h, Runnable r) {
+    return messages.stream().anyMatch(m -> m.target == h && m.callback == r);
+  }
   public synchronized void addIdleHandler(IdleHandler h) {
     idleHandlers.add(Objects.requireNonNull(h));
     wake();

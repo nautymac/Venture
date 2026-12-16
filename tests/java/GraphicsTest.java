@@ -100,6 +100,25 @@ public final class GraphicsTest {
     check(arrays.get(0) != 0 && vao.get(0) == arrays.get(0) && depthWrites[0], "GLES30 vertex arrays, glGetBooleanv");
     android.opengl.GLES30.glBindVertexArray(0);
     android.opengl.GLES30.glDeleteVertexArrays(1, new int[]{arrays.get(0)}, 0);
+    // Asynchronous readback, as video players use it: a pixel buffer, a fence and a mapping.
+    int[] pack = new int[1];
+    GLES20.glGenBuffers(1, pack, 0);
+    GLES20.glBindBuffer(0x88eb, pack[0]);
+    GLES20.glBufferData(0x88eb, 4, null, 0x88e1);
+    GLES20.glClearColor(1, 0, 1, 1);
+    GLES20.glClear(0x4000);
+    android.opengl.GLES30.glReadPixels(0, 0, 1, 1, 0x1908, 0x1401, 0);
+    long fence = android.opengl.GLES30.glFenceSync(0x9117, 0);
+    int waited = android.opengl.GLES30.glClientWaitSync(fence, 1, 1_000_000_000L);
+    android.opengl.GLES30.glDeleteSync(fence);
+    check(fence != 0 && (waited == 0x911a || waited == 0x911c), "GLES30 fence");
+    var mapped = (java.nio.ByteBuffer) android.opengl.GLES30.glMapBufferRange(0x88eb, 0, 4, 1);
+    check(mapped != null && mapped.capacity() == 4 && mapped.get(0) == -1 && mapped.get(1) == 0 && mapped.get(2) == -1,
+        "GLES30 pixel buffer readback");
+    check(android.opengl.GLES30.glUnmapBuffer(0x88eb), "GLES30 unmap");
+    GLES20.glBindBuffer(0x88eb, 0);
+    GLES20.glDeleteBuffers(1, pack, 0);
+    check(EGLExt.eglPresentationTimeANDROID(display, surface, 1), "EGL presentation time");
     check(android.opengl.GLES30.glGetError() == 0, "GLES30 calls raise no GL error");
     javax.microedition.khronos.egl.EGL10 egl10 =
         (javax.microedition.khronos.egl.EGL10) javax.microedition.khronos.egl.EGLContext.getEGL();

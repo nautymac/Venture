@@ -5,6 +5,23 @@ package android.opengl;
 public class GLES30 extends GLES20 {
   GLES30() {}
 
+  // Sync objects are the driver's GLsync handles.
+  public static native long glFenceSync(int condition, int flags);
+  public static native int glClientWaitSync(long sync, int flags, long timeout);
+  public static native void glWaitSync(long sync, int flags, long timeout);
+  public static native void glDeleteSync(long sync);
+  public static native void glReadBuffer(int mode);
+  public static native void glBlitFramebuffer(int srcX0, int srcY0, int srcX1, int srcY1, int dstX0, int dstY0,
+      int dstX1, int dstY1, int mask, int filter);
+  // The bound GL_PIXEL_PACK_BUFFER receives the pixels, from offset.
+  public static native void glReadPixels(int x, int y, int width, int height, int format, int type, int offset);
+  // The mapping as a direct buffer, as AOSP's JNI returns it (big-endian until order() is called), or null.
+  public static java.nio.Buffer glMapBufferRange(int target, int offset, int length, int access) {
+    return mapBufferRange(target, offset, length, access);
+  }
+  private static native java.nio.ByteBuffer mapBufferRange(int target, int offset, int length, int access);
+  public static native boolean glUnmapBuffer(int target);
+
   public static native void glBindVertexArray(int array);
   public static native void glReadBuffer(int mode);
   public static void glDrawBuffers(int n, int[] bufs, int offset) { vectors(0, 0, n, bufs, offset); }

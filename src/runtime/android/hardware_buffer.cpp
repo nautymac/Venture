@@ -6,6 +6,7 @@
 #include <cstring>
 
 #include "android/handles.h"
+#include "android/native_window.h"
 #include "common/log.h"
 #include "core/address_space.h"
 
@@ -95,6 +96,34 @@ bool write_hardware_buffer(GuestAddr handle, std::span<const std::uint8_t> rgba)
   if (!b->memory) return false;
   std::memcpy(g2h(b->memory), rgba.data(), rgba.size());  // CPU buffers are tightly packed (stride == width)
   return true;
+}
+bool write_hardware_buffer(GuestAddr handle, std::shared_ptr<const SurfaceFrame> frame) {
+  auto b = buffers.get(handle);
+  if (!b || !frame) return false;
+  std::lock_guard lock(b->mutex);
+  // CPU buffers are plain memory, and a framebuffer usage lets the guest draw
+  // into the buffer: the frame would not stay what the buffer holds.
+  if (!b->gpu || (b->desc.usage & ahb::gpu_framebuffer)) {
+    b->frame.reset();
+    return write_hardware_buffer(handle, frame->rgba);
+  }
+  b->frame = std::move(frame);
+  b->uploaded = b->exposed && write_hardware_buffer(handle, b->frame->rgba);
+  return b->uploaded || !b->exposed;
+}
+bool expose_hardware_buffer(GuestAddr handle) {
+  auto b = buffers.get(handle);
+  if (!b) return false;
+  std::lock_guard lock(b->mutex);
+  b->exposed = true;
+  if (b->frame && !b->uploaded) b->uploaded = write_hardware_buffer(handle, b->frame->rgba);
+  return !b->frame || b->uploaded;
+}
+std::shared_ptr<const SurfaceFrame> hardware_buffer_frame(GuestAddr handle) {
+  auto b = buffers.get(handle);
+  if (!b) return nullptr;
+  std::lock_guard lock(b->mutex);
+  return b->frame;
 }
 void set_gpu_allocator(GpuAllocator value) {
   std::lock_guard lock(allocator_mutex);
