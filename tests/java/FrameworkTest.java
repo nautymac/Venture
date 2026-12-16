@@ -223,6 +223,12 @@ public final class FrameworkTest {
     check(sparse.get(2, first) == null && sparse.get(3, first) == first, "SparseArray distinguishes missing and null");
     check(sparse.indexOfValue(first) == 2 && sparse.indexOfValue(new String("same")) == -1,
         "SparseArray indexOfValue uses identity");
+    var sameSparse = new android.util.SparseArray<Object>();
+    for (int i = 0; i < sparse.size(); ++i) sameSparse.put(sparse.keyAt(i), sparse.valueAt(i));
+    check(sparse.contentEquals(sameSparse) && sparse.contentHashCode() == sameSparse.contentHashCode()
+        && !sparse.contentEquals(null), "SparseArray content equality");
+    sameSparse.put(100, first);
+    check(!sparse.contentEquals(sameSparse), "SparseArray content inequality");
     check(sparse.indexOfKey(0) == ~1, "SparseArray missing-key index preserves insertion point");
     var copy = sparse.clone(); copy.removeAtRange(1, 99);
     check(copy.size() == 1 && sparse.size() == 3 && copy.valueAt(0) == equal, "SparseArray clone owns arrays and shares values");

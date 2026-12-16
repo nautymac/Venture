@@ -6,6 +6,7 @@
 #include "core/process.h"
 #include "common/log.h"
 #include <unordered_map>
+#include <algorithm>
 #include <limits>
 #include <chrono>
 #include <cstring>
@@ -242,6 +243,55 @@ int publish_window_rgba(NativeWindow* window, std::vector<std::uint8_t>&& rgba,
   }
   if (notify) notify();
   return result;
+}
+int publish_window_copy(NativeWindow* window, const SurfaceFrame& source, const Rect& crop, std::int32_t width,
+                        std::int32_t height, bool flip_x, bool flip_y, bool filter) {
+  if (crop.left < 0 || crop.top < 0 || crop.right <= crop.left || crop.bottom <= crop.top ||
+      crop.right > source.width || crop.bottom > source.height || width <= 0 || height <= 0 ||
+      std::uint64_t(width) * height * 4 > INT32_MAX ||
+      source.rgba.size() != std::size_t(source.width) * source.height * 4)
+    return -err::invalid;
+  if (!has_window_image_consumer(window)) return 0;
+  const auto crop_width = crop.right - crop.left, crop_height = crop.bottom - crop.top;
+  const auto source_row = [&](std::int32_t y) {
+    return source.rgba.data() + (std::size_t(crop.top + y) * source.width + crop.left) * 4;
+  };
+  // The two source texels around each output pixel's center and the second one's weight of 256.
+  struct Sample { std::int32_t first, second; std::uint32_t weight; };
+  const auto samples = [filter](std::int32_t out, std::int32_t in, bool flip) {
+    std::vector<Sample> result(out);
+    for (std::int32_t i = 0; i < out; ++i) {
+      const double center = ((flip ? out - 1 - i : i) + 0.5) * in / out;
+      const double at = filter ? std::max(center - 0.5, 0.0) : center;
+      const auto first = std::min(std::int32_t(at), in - 1);
+      result[i] = {first, std::min(first + 1, in - 1), filter ? std::uint32_t((at - first) * 256) : 0};
+    }
+    return result;
+  };
+  std::vector<std::uint8_t> rgba;
+  try {
+    const auto row = std::size_t(width) * 4;
+    rgba.resize(row * height);
+    if (crop_width == width && crop_height == height && !flip_x) {
+      for (std::int32_t y = 0; y < height; ++y)
+        std::memcpy(rgba.data() + std::size_t(y) * row, source_row(flip_y ? height - 1 - y : y), row);
+    } else {
+      const auto columns = samples(width, crop_width, flip_x), rows = samples(height, crop_height, flip_y);
+      for (std::int32_t y = 0; y < height; ++y) {
+        const auto* upper = source_row(rows[y].first);
+        const auto* lower = source_row(rows[y].second);
+        const auto v = rows[y].weight;
+        auto* out = rgba.data() + std::size_t(y) * row;
+        for (const auto& [first, second, u] : columns) {
+          const auto a = std::size_t(first) * 4, b = std::size_t(second) * 4;
+          for (int c = 0; c < 4; ++c)
+            *out++ = std::uint8_t(((upper[a + c] * (256 - u) + upper[b + c] * u) * (256 - v) +
+                                   (lower[a + c] * (256 - u) + lower[b + c] * u) * v + 32768) >> 16);
+        }
+      }
+    }
+  } catch (const std::bad_alloc&) { return -err::no_memory; }
+  return publish_window_rgba(window, std::move(rgba), width, height, std::numeric_limits<std::int64_t>::min());
 }
 bool window_shared_image_consumer(NativeWindow* window) {
   std::lock_guard lock(window->lock);

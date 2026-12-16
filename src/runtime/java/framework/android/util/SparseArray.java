@@ -61,6 +61,21 @@ public class SparseArray<E> implements Cloneable {
     return -1;
   }
   public void clear() { Arrays.fill(values, 0, size, null); size = 0; }
+  /** API 31: same keys in the same order, with equal values. */
+  public boolean contentEquals(SparseArray<?> other) {
+    if (other == null) return false;
+    if (other == this) return true;
+    if (size != other.size) return false;
+    for (int i = 0; i < size; i++)
+      if (keys[i] != other.keys[i] || !java.util.Objects.equals(values[i], other.values[i])) return false;
+    return true;
+  }
+  /** API 31: a hash consistent with contentEquals. */
+  public int contentHashCode() {
+    int hash = 0;
+    for (int i = 0; i < size; i++) hash = 31 * (31 * hash + keys[i]) + java.util.Objects.hashCode(values[i]);
+    return hash;
+  }
   private void checkIndex(int index) { if (index < 0 || index >= size) throw new ArrayIndexOutOfBoundsException(index); }
   @Override public String toString() {
     StringBuilder result = new StringBuilder("{");

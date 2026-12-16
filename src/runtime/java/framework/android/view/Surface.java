@@ -50,16 +50,30 @@ public class Surface implements AutoCloseable {
   public void close() {
     release();
   }
-  // Software canvases draw into nothing: there is no Android view compositor, as Canvas notes.
+  // The canvas is as large as the window's buffers and starts out clear. Its pixels go to the window's
+  // consumer (SurfaceTexture, ImageReader); without one they are dropped, as Canvas notes.
   private android.graphics.Canvas locked;
   public synchronized android.graphics.Canvas lockCanvas(android.graphics.Rect dirty) {
     if (nativeHandle == 0) throw new IllegalArgumentException("Surface has been released");
     if (locked != null) throw new IllegalArgumentException("Surface was already locked");
-    return locked = new android.graphics.Canvas();
+    return locked = canvas(false);
   }
-  public android.graphics.Canvas lockHardwareCanvas() { return lockCanvas(null); }
+  private android.graphics.Canvas canvas(boolean hardware) {
+    int[] size = com.venture.runtime.NativeHost.surfaceSize(nativeHandle);
+    if (size == null) throw new IllegalArgumentException("Surface has been released");
+    return android.graphics.Canvas.ventureSurface(size[0], size[1],
+        com.venture.runtime.NativeHost.surfaceConsumed(nativeHandle), hardware);
+  }
+  public synchronized android.graphics.Canvas lockHardwareCanvas() {
+    if (nativeHandle == 0) throw new IllegalStateException("Surface has already been released.");
+    if (locked != null) throw new IllegalStateException("Surface was already locked");
+    return locked = canvas(true);
+  }
   public synchronized void unlockCanvasAndPost(android.graphics.Canvas canvas) {
     if (canvas != locked) throw new IllegalArgumentException("canvas object must be the same instance that was previously returned by lockCanvas");
     locked = null;
+    if (nativeHandle == 0) return;
+    int result = canvas.venturePost(nativeHandle);
+    if (result != 0) android.util.Log.w("Surface", "Posting a canvas failed: errno " + -result);
   }
 }

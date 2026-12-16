@@ -10,6 +10,7 @@
 #include "core/guest.h"
 
 namespace venture::android {
+struct SurfaceFrame;
 // AOSP libs/nativewindow/include/android/hardware_buffer.h, AArch64 ABI.
 struct HardwareBufferDesc {
   std::uint32_t width, height, layers, format;
@@ -42,6 +43,11 @@ struct HardwareBuffer {
   std::atomic<int> refs{1};
   std::mutex mutex;
   bool locked = false;
+  // The image queue frame this buffer holds, when the queue is its only
+  // writer. A frame only Java has seen is uploaded once native code asks for
+  // the buffer (expose_hardware_buffer); `uploaded` tells whether it was.
+  std::shared_ptr<const SurfaceFrame> frame;
+  bool exposed = false, uploaded = false;
   ~HardwareBuffer();
 };
 
@@ -67,4 +73,12 @@ void set_gpu_allocator(GpuAllocator allocator);
 // Producer side of an image queue (AImageReader): fills a buffer of format
 // R8G8B8A8_UNORM or R8G8B8X8_UNORM with width x height x 4 bytes of pixels.
 bool write_hardware_buffer(GuestAddr handle, std::span<const std::uint8_t> rgba);
+// The same for a frame the buffer keeps. Until native code has seen the
+// buffer its upload waits: a Java consumer may only draw the frame elsewhere.
+bool write_hardware_buffer(GuestAddr handle, std::shared_ptr<const SurfaceFrame> frame);
+// Native code receives the buffer (AHardwareBuffer_fromHardwareBuffer,
+// AImage_getHardwareBuffer): uploads a waiting frame, and later ones at once.
+bool expose_hardware_buffer(GuestAddr handle);
+// The frame a queue wrote last, or null when the guest can write the buffer itself.
+std::shared_ptr<const SurfaceFrame> hardware_buffer_frame(GuestAddr handle);
 }  // namespace venture::android

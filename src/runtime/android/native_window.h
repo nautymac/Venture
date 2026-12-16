@@ -106,6 +106,10 @@ int publish_window_rgba(NativeWindow*, std::span<const std::uint8_t> rgba,
 // may receive a retired frame's storage for reuse by the same producer.
 int publish_window_rgba(NativeWindow*, std::vector<std::uint8_t>&& rgba,
                         std::int32_t width, std::int32_t height, std::int64_t timestamp_ns);
+// Publishes the pixels of `source` inside `crop` as a width x height frame, optionally
+// mirrored. Another size is sampled at pixel centers: bilinear when `filter` is set, else nearest.
+int publish_window_copy(NativeWindow*, const SurfaceFrame& source, const Rect& crop, std::int32_t width,
+                        std::int32_t height, bool flip_x, bool flip_y, bool filter);
 // A decoder's output size for this window: {0,0} (the producer's own size)
 // for a SurfaceTexture or ImageReader consumer, else the window's extent,
 // such as an XR Surface swapchain's fixed size.

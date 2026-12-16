@@ -472,6 +472,25 @@ TEST_CASE("MediaPlayer JNI and Looper prepare start seek loop release callbacks"
     if(env->ExceptionCheck())env->ExceptionDescribe();REQUIRE_FALSE(env->ExceptionCheck());
     if(failure){auto text=env->GetStringUTFChars(failure,nullptr);INFO(std::string(text));CHECK(failure==nullptr);env->ReleaseStringUTFChars(failure,text);}
   }
+  {
+    auto payload=std::make_shared<TestPayload>();
+    android::set_gpu_allocator({[](const android::HardwareBufferDesc&){return true;},
+      [payload](const android::HardwareBufferDesc&)->std::shared_ptr<const android::GpuPayload>{return payload;},
+      [](const android::GpuPayload& p,std::span<const std::uint8_t> rgba){static_cast<const TestPayload&>(p).writes++;return !rgba.empty();}});
+    method=env->GetStaticMethodID(cls,"canvasCopy","()Ljava/lang/String;");REQUIRE(method);
+    failure=static_cast<jstring>(env->CallStaticObjectMethod(cls,method));
+    if(env->ExceptionCheck())env->ExceptionDescribe();REQUIRE_FALSE(env->ExceptionCheck());
+    if(failure){auto text=env->GetStringUTFChars(failure,nullptr);INFO(std::string(text));CHECK(failure==nullptr);env->ReleaseStringUTFChars(failure,text);}
+    CHECK(payload->writes==0);  // only Java saw the buffer
+    // Native code receiving a buffer gets the frame written before, and later ones at once.
+    GuestAddr buffer=0;REQUIRE(android::allocate_hardware_buffer({1,1,1,1,android::ahb::gpu_sampled_image,0,0,0},&buffer)==0);
+    auto frame=std::make_shared<android::SurfaceFrame>();frame->width=frame->height=1;frame->rgba={1,2,3,4};
+    CHECK(android::write_hardware_buffer(buffer,frame));CHECK(payload->writes==0);
+    CHECK(android::expose_hardware_buffer(buffer));CHECK(payload->writes==1);
+    CHECK(android::expose_hardware_buffer(buffer));CHECK(payload->writes==1);
+    CHECK(android::write_hardware_buffer(buffer,frame));CHECK(payload->writes==2);
+    android::release_hardware_buffer(buffer);
+  }
   android::set_gpu_allocator({});
   env->DeleteLocalRef(config);env->DeleteLocalRef(packets);env->DeleteLocalRef(times);env->DeleteLocalRef(array_type);
   method=env->GetStaticMethodID(cls,"video","(Ljava/lang/String;)Ljava/lang/String;");REQUIRE(method);

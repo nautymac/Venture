@@ -392,6 +392,25 @@ void JNICALL gl_attrib_offset(JNIEnv*, jclass, jint index, jint size, jint type,
   GL(PFNGLVERTEXATTRIBPOINTERPROC, glVertexAttribPointer)(index, size, type, normalized, stride,
       reinterpret_cast<const void*>(static_cast<std::intptr_t>(offset)));
 }
+jlong JNICALL gl_fence_sync(JNIEnv*, jclass, jint condition, jint flags) {
+  return static_cast<jlong>(reinterpret_cast<std::uintptr_t>(GL(PFNGLFENCESYNCPROC, glFenceSync)(condition, flags)));
+}
+jint JNICALL gl_client_wait_sync(JNIEnv*, jclass, jlong sync, jint flags, jlong timeout) {
+  return GL(PFNGLCLIENTWAITSYNCPROC, glClientWaitSync)(pointer<GLsync>(sync), flags, static_cast<GLuint64>(timeout));
+}
+void JNICALL gl_wait_sync(JNIEnv*, jclass, jlong sync, jint flags, jlong timeout) {
+  GL(PFNGLWAITSYNCPROC, glWaitSync)(pointer<GLsync>(sync), flags, static_cast<GLuint64>(timeout));
+}
+void JNICALL gl_delete_sync(JNIEnv*, jclass, jlong sync) { GL(PFNGLDELETESYNCPROC, glDeleteSync)(pointer<GLsync>(sync)); }
+void JNICALL gl_read_pixels_offset(JNIEnv*, jclass, jint x, jint y, jint width, jint height, jint format, jint type,
+                                   jint offset) {
+  GL(PFNGLREADPIXELSPROC, glReadPixels)(x, y, width, height, format, type,
+      reinterpret_cast<void*>(static_cast<std::intptr_t>(offset)));
+}
+jobject JNICALL gl_map_buffer_range(JNIEnv* env, jclass, jint target, jint offset, jint length, jint access) {
+  auto* address = GL(PFNGLMAPBUFFERRANGEPROC, glMapBufferRange)(target, offset, length, access);
+  return address ? env->NewDirectByteBuffer(address, length) : nullptr;
+}
 // Calls whose Java and GL parameters match one to one.
 template <class T, gfx::detail::AngleName Name, class R, class... A> R JNICALL forward(JNIEnv*, jclass, A... args) {
   if constexpr (std::is_void_v<R>) gl<T, Name>()(args...);
@@ -505,8 +524,15 @@ void register_natives(JNIEnv* env) {
   cls = env->FindClass("android/opengl/GLES30");
   if (!cls) return;
   const JNINativeMethod gl30[]{METHOD("glGetStringi", "(II)Ljava/lang/String;", get_string_i),
-                              FORWARD(glBindVertexArray, "(I)V", PFNGLBINDVERTEXARRAYPROC, void, jint),
-                              FORWARD(glReadBuffer, "(I)V", PFNGLREADBUFFERPROC, void, jint)};
+    FORWARD(glBindVertexArray, "(I)V", PFNGLBINDVERTEXARRAYPROC, void, jint),
+    METHOD("glFenceSync", "(II)J", gl_fence_sync), METHOD("glClientWaitSync", "(JIJ)I", gl_client_wait_sync),
+    METHOD("glWaitSync", "(JIJ)V", gl_wait_sync), METHOD("glDeleteSync", "(J)V", gl_delete_sync),
+    METHOD("glReadPixels", "(IIIIIII)V", gl_read_pixels_offset),
+    METHOD("mapBufferRange", "(IIII)Ljava/nio/ByteBuffer;", gl_map_buffer_range),
+    FORWARD(glUnmapBuffer, "(I)Z", PFNGLUNMAPBUFFERPROC, jboolean, jint),
+    FORWARD(glReadBuffer, "(I)V", PFNGLREADBUFFERPROC, void, jint),
+    FORWARD(glBlitFramebuffer, "(IIIIIIIIII)V", PFNGLBLITFRAMEBUFFERPROC, void, jint, jint, jint, jint, jint, jint, jint,
+            jint, jint, jint)};
   env->RegisterNatives(cls, gl30, std::size(gl30));
   env->DeleteLocalRef(cls);
 #undef FORWARD

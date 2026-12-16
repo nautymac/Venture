@@ -376,7 +376,8 @@ int image_plane_data(Image* p, int plane, GuestAddr* data, std::int32_t* length)
   }
   return 0;
 }
-int image_buffer(Image* p, GuestAddr* out) {
+// `native` says the caller is guest native code, which may import the buffer at once.
+int hold_image_buffer(Image* p, GuestAddr* out, bool native) {
   if (!out) return invalid_parameter;
   *out = 0;
   auto i = images.get(p);
@@ -418,20 +419,33 @@ int image_buffer(Image* p, GuestAddr* out) {
     }
     const auto buffer = s.buffer;  // a concurrent acquisition may grow slots while unlocked
     reader_lock.unlock();
-    if (!android::write_hardware_buffer(buffer, f.rgba)) {
+    if (!android::write_hardware_buffer(buffer, i->frame)) {
       reader_lock.lock();
       r.slots[slot].busy = false;
       log::warn("media", "AImage_getHardwareBuffer: writing the {}x{} frame failed", f.width, f.height);
       return unsupported;
     }
     i->slot = slot;
+    if (native && !android::expose_hardware_buffer(buffer)) {
+      log::warn("media", "AImage_getHardwareBuffer: writing the {}x{} frame failed", f.width, f.height);
+      return unsupported;
+    }
     *out = buffer;
     return 0;
   }
-  std::lock_guard reader_lock(r.mutex);
-  *out = r.slots[i->slot].buffer;  // not acquired for the caller, as on Android
+  GuestAddr buffer = 0;
+  {
+    std::lock_guard reader_lock(r.mutex);
+    buffer = r.slots[i->slot].buffer;
+  }
+  if (native && !android::expose_hardware_buffer(buffer)) {
+    log::warn("media", "AImage_getHardwareBuffer: writing the {}x{} frame failed", f.width, f.height);
+    return unsupported;
+  }
+  *out = buffer;  // not acquired for the caller, as on Android
   return 0;
 }
+int image_buffer(Image* p, GuestAddr* out) { return hold_image_buffer(p, out, true); }
 }  // namespace
 
 void register_image_reader(HleLibrary& lib) {
@@ -503,6 +517,6 @@ int plane(GuestAddr image, int index, GuestAddr* data, std::int32_t* length, std
   if (auto e = image_row_stride(p, index, row_stride)) return e;
   return image_plane_data(p, index, data, length);
 }
-int hardware_buffer(GuestAddr image, GuestAddr* buffer) { return image_buffer(g2h<Image>(image), buffer); }
+int hardware_buffer(GuestAddr image, GuestAddr* buffer) { return hold_image_buffer(g2h<Image>(image), buffer, false); }
 }  // namespace image_reader
 }  // namespace venture::hle

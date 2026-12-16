@@ -256,6 +256,73 @@ public class MediaFlow {
     } catch(Throwable e){return "image reader: "+e;}
     finally {if(codec!=null)codec.release();reader.close();events.quitSafely();try{events.join(2000);}catch(InterruptedException e){Thread.currentThread().interrupt();}}
   }
+  // Photon's player copies each decoded frame, mirrored top to bottom, from one
+  // ImageReader to the next through a HardwareBuffer bitmap and a Surface canvas.
+  public static String canvasCopy() {
+    final int width=8,height=4,top=0xffff0000,bottom=0xff0000ff,mark=0xff00ff00;
+    var first=android.media.ImageReader.newInstance(width,height,android.graphics.ImageFormat.PRIVATE,3,
+        android.hardware.HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE);
+    var second=android.media.ImageReader.newInstance(width,height,android.hardware.HardwareBuffer.RGBA_8888,3);
+    var small=android.media.ImageReader.newInstance(width/2,height/2,android.hardware.HardwareBuffer.RGBA_8888,3);
+    try {
+      var paint=new android.graphics.Paint();
+      var canvas=first.getSurface().lockHardwareCanvas();
+      if(canvas.getWidth()!=width || canvas.getHeight()!=height || !canvas.isHardwareAccelerated())return "canvas size";
+      paint.setColor(top);canvas.drawRect(0,0,width,height/2,paint);
+      paint.setColor(bottom);canvas.drawRect(0,height/2,width,height,paint);
+      first.getSurface().unlockCanvasAndPost(canvas);
+      var image=first.acquireLatestImage();
+      if(image==null)return "the canvas was not posted";
+      var buffer=image.getHardwareBuffer();
+      if(buffer==null)return "no hardware buffer";
+      var bitmap=android.graphics.Bitmap.wrapHardwareBuffer(buffer,null);
+      if(bitmap.getWidth()!=width || bitmap.getHeight()!=height || bitmap.isMutable()
+          || bitmap.getConfig()!=android.graphics.Bitmap.Config.HARDWARE)return "hardware bitmap";
+      try{bitmap.getPixel(0,0);return "hardware bitmap pixel access";}catch(IllegalStateException expected){}
+      var all=new android.graphics.Rect(0,0,width,height);
+      for(int mode=0;mode<4;mode++) {
+        // 0 upright, 1 mirrored vertically, 2 both ways, 3 mirrored with more drawing on top.
+        canvas=second.getSurface().lockHardwareCanvas();
+        canvas.save();
+        if(mode!=0)canvas.scale(mode==2?-1f:1f,-1f,width/2,height/2);
+        canvas.drawBitmap(bitmap,all,all,paint);
+        canvas.restore();
+        paint.setColor(mark);
+        if(mode==3)canvas.drawRect(0,0,1,1,paint);
+        second.getSurface().unlockCanvasAndPost(canvas);
+        var copy=second.acquireLatestImage();
+        if(copy==null)return "no copy "+mode;
+        int[] got={pixel(copy,0,0),pixel(copy,width-1,0),pixel(copy,0,height-1),pixel(copy,width-1,height-1)};
+        copy.close();
+        int up=mode==0?top:bottom,down=mode==0?bottom:top;
+        int[] want={mode==3?mark:up,up,down,down};
+        if(!java.util.Arrays.equals(got,want))return "copy "+mode+" "+hex(got)+" instead of "+hex(want);
+      }
+      // A canvas of another size scales the frame.
+      canvas=small.getSurface().lockHardwareCanvas();
+      canvas.drawBitmap(bitmap,all,new android.graphics.Rect(0,0,width/2,height/2),paint);
+      small.getSurface().unlockCanvasAndPost(canvas);
+      var scaled=small.acquireLatestImage();
+      if(scaled==null)return "no scaled copy";
+      int[] got={pixel(scaled,0,0),pixel(scaled,width/2-1,height/2-1)};
+      scaled.close();
+      if(got[0]!=top || got[1]!=bottom)return "scaled copy "+hex(got);
+      buffer.close();image.close();bitmap.recycle();
+      return null;
+    } catch(Throwable e){return "canvas copy: "+e;}
+    finally {first.close();second.close();small.close();}
+  }
+  private static int pixel(android.media.Image image,int x,int y) {
+    var plane=image.getPlanes()[0];
+    int at=y*plane.getRowStride()+x*plane.getPixelStride();
+    var b=plane.getBuffer();
+    return (b.get(at+3)&255)<<24|(b.get(at)&255)<<16|(b.get(at+1)&255)<<8|b.get(at+2)&255;
+  }
+  private static String hex(int[] values) {
+    var text=new StringBuilder();
+    for(int v:values)text.append(Integer.toHexString(v)).append(' ');
+    return text.toString().trim();
+  }
   public static String image(byte[] config, byte[][] packets, long[] times) {
     android.media.MediaCodec codec=null;
     try {
