@@ -5,8 +5,9 @@ import java.awt.geom.*;
 import java.util.ArrayDeque;
 
 // A canvas over a Bitmap draws into its pixels with Java2D (apps render text and
-// shapes into bitmaps they upload as textures). There is no host view renderer, so
-// a canvas without a bitmap accepts drawing and discards it, keeping its matrix,
+// shapes into bitmaps they upload as textures). A Surface's canvas posts what was
+// drawn to the surface's consumer. There is no host view renderer, so any other
+// canvas without a bitmap accepts drawing and discards it, keeping its matrix,
 // clip and save depth.
 public class Canvas {
   private Bitmap bitmap;
@@ -15,7 +16,78 @@ public class Canvas {
   private Shape clip;  // device space; null = unclipped
   private record State(AffineTransform matrix, Shape clip) {}
   private final ArrayDeque<State> saved = new ArrayDeque<>();
+  // A Surface's canvas: its bitmap is made by the first drawing call that needs one. Video
+  // players copy whole frames between surfaces (a HardwareBuffer bitmap drawn over all of
+  // the canvas, perhaps mirrored); such a frame waits here and is posted without Java2D.
+  private boolean surface, hardware;
+  private record Frame(Bitmap source, Rect src, RectF dst, AffineTransform matrix, boolean flipX, boolean flipY,
+      Paint paint) {}
+  private Frame frame;
   public Canvas() {}
+  // Surface.lockCanvas. Nothing shows the pixels of a surface without a consumer.
+  public static Canvas ventureSurface(int width, int height, boolean consumed, boolean hardware) {
+    Canvas canvas = new Canvas();
+    canvas.width = width;
+    canvas.height = height;
+    canvas.surface = consumed;
+    canvas.hardware = hardware;
+    return canvas;
+  }
+  // Surface.unlockCanvasAndPost: 0 or -errno.
+  public int venturePost(long window) {
+    if (!surface) return 0;
+    if (bitmap == null && frame != null) {
+      int result = com.venture.runtime.NativeHost.publishHardwareBuffer(window, frame.source.hardwareBuffer(),
+          frame.src.left, frame.src.top, frame.src.right, frame.src.bottom, width, height, frame.flipX, frame.flipY,
+          filters(frame.paint));
+      if (result != -95) return result;  // -EOPNOTSUPP: the pixels have to come through Java
+    }
+    raster();
+    surface = false;
+    return com.venture.runtime.NativeHost.publishSurfacePixels(window, width, height,
+        ((java.awt.image.DataBufferInt) bitmap.image().getRaster().getDataBuffer()).getData());
+  }
+  // Whether there are pixels to draw into.
+  private boolean raster() {
+    if (bitmap != null || !surface) return bitmap != null;
+    bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+    if (frame != null) {
+      Frame first = frame;
+      frame = null;
+      AffineTransform current = matrix;
+      Shape currentClip = clip;
+      matrix = first.matrix;
+      clip = null;
+      try {
+        image(first.source, first.src, first.dst, first.paint);
+      } finally {
+        matrix = current;
+        clip = currentClip;
+      }
+    }
+    return true;
+  }
+  private static boolean filters(Paint paint) {
+    return paint != null && (paint.getFlags() & Paint.FILTER_BITMAP_FLAG) != 0;
+  }
+  private static boolean near(double a, double b) { return Math.abs(a - b) < 1e-3; }
+  // Keeps a HardwareBuffer bitmap drawn first, over the whole surface.
+  private boolean frame(Bitmap source, Rect src, RectF dst, Paint paint) {
+    if (!surface || bitmap != null || frame != null || source.hardwareBuffer() == 0 || clip != null
+        || (paint != null && paint.getAlpha() < 255)
+        || !near(matrix.getShearX(), 0) || !near(matrix.getShearY(), 0)) return false;
+    Rect from = src == null ? new Rect(0, 0, source.getWidth(), source.getHeight()) : new Rect(src);
+    if (from.left < 0 || from.top < 0 || from.right > source.getWidth() || from.bottom > source.getHeight()
+        || from.isEmpty()) return false;
+    double[] p = {dst.left, dst.top, dst.right, dst.bottom};
+    matrix.transform(p, 0, p, 0, 2);
+    boolean flipX = p[0] > p[2], flipY = p[1] > p[3];
+    if (!near(flipX ? p[2] : p[0], 0) || !near(flipX ? p[0] : p[2], width)
+        || !near(flipY ? p[3] : p[1], 0) || !near(flipY ? p[1] : p[3], height)) return false;
+    frame = new Frame(source, from, new RectF(dst.left, dst.top, dst.right, dst.bottom),
+        new AffineTransform(matrix), flipX, flipY, paint == null ? null : new Paint(paint));
+    return true;
+  }
   public Canvas(Bitmap bitmap) {
     setBitmap(bitmap);
   }
@@ -24,6 +96,8 @@ public class Canvas {
     if (bitmap != null && !bitmap.isMutable())
       throw new IllegalStateException("Immutable bitmap passed to Canvas constructor");
     this.bitmap = bitmap;
+    surface = false;
+    frame = null;
     width = bitmap == null ? 0 : bitmap.getWidth();
     height = bitmap == null ? 0 : bitmap.getHeight();
     matrix = new AffineTransform();
@@ -36,7 +110,7 @@ public class Canvas {
     return height;
   }
   public boolean isHardwareAccelerated() {
-    return false;
+    return hardware;
   }
   public int save() {
     saved.push(new State(new AffineTransform(matrix), clip));
@@ -57,6 +131,12 @@ public class Canvas {
   }
   public void translate(float dx, float dy) { matrix.translate(dx, dy); }
   public void scale(float sx, float sy) { matrix.scale(sx, sy); }
+  public final void scale(float sx, float sy, float px, float py) {
+    if (sx == 1.0f && sy == 1.0f) return;
+    translate(px, py);
+    scale(sx, sy);
+    translate(-px, -py);
+  }
   public void rotate(float degrees) { matrix.rotate(Math.toRadians(degrees)); }
   public void concat(Matrix m) {
     if (m != null) matrix.concatenate(m.transform());
@@ -90,9 +170,9 @@ public class Canvas {
   }
   // A Graphics2D for one drawing call, or null without a bitmap.
   private Graphics2D graphics(Paint paint) {
-    if (bitmap == null) return null;
+    if (!raster()) return null;
     if (bitmap.isRecycled()) throw new RuntimeException("Canvas: trying to use a recycled bitmap");
-    Graphics2D g = bitmap.image.createGraphics();
+    Graphics2D g = bitmap.image().createGraphics();
     if (clip != null) g.setClip(clip);
     g.transform(matrix);
     if (paint != null) {
@@ -211,6 +291,8 @@ public class Canvas {
     }
   }
   private void image(Bitmap source, Rect src, RectF dst, Paint paint) {
+    if (source.isRecycled()) throw new RuntimeException("Canvas: trying to use a recycled bitmap " + source);
+    if (frame(source, src, dst, paint)) return;
     Graphics2D g = graphics(paint);
     if (g == null) return;
     try {
@@ -227,7 +309,7 @@ public class Canvas {
       try {
         target.transform(at);
         target.clipRect(sx, sy, sw, sh);
-        target.drawImage(source.image, 0, 0, null);
+        target.drawImage(source.image(), 0, 0, null);
       } finally {
         target.dispose();
       }
@@ -248,7 +330,7 @@ public class Canvas {
     Graphics2D g = graphics(paint);
     if (g == null) return;
     try {
-      g.drawImage(bitmap.image, m.transform(), null);
+      g.drawImage(bitmap.image(), m.transform(), null);
     } finally {
       g.dispose();
     }

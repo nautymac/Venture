@@ -587,7 +587,10 @@ std::optional<Image> ahb_image(VkDevice d, const VkImageCreateInfo& info, VkResu
   if ((!external || !(external->handleTypes & ahb_handle)) && !external_format) return std::nullopt;
   auto format = external_format ? vk_format(external_format) : info.format;
   std::optional<VkImageCreateInfo> canonical;
-  if (format && (!external_format || info.format == VK_FORMAT_UNDEFINED) && info.imageType == VK_IMAGE_TYPE_2D &&
+  // With an external format the image's own must be undefined. Quest's driver also takes
+  // the equivalent format vkGetAndroidHardwareBufferPropertiesANDROID reported beside it,
+  // which Photon's video player passes; both name the same texels.
+  if (format && (!external_format || info.format == VK_FORMAT_UNDEFINED || info.format == format) && info.imageType == VK_IMAGE_TYPE_2D &&
       info.tiling == VK_IMAGE_TILING_OPTIMAL && info.samples == VK_SAMPLE_COUNT_1_BIT && info.extent.depth == 1)
     canonical = canonical_image(device_physical(d), format, info.extent.width, info.extent.height, info.mipLevels,
                                 info.arrayLayers);

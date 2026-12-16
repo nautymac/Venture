@@ -26,6 +26,7 @@ struct ImageInfo {
 int info(GuestAddr image, ImageInfo* out);
 int plane(GuestAddr image, int index, GuestAddr* data, std::int32_t* length, std::int32_t* pixel_stride,
           std::int32_t* row_stride);
-// The image's AHardwareBuffer, not acquired for the caller.
+// The image's AHardwareBuffer, not acquired for the caller. Its pixels reach the
+// GPU once native code receives it (android::expose_hardware_buffer).
 int hardware_buffer(GuestAddr image, GuestAddr* buffer);
 }  // namespace venture::hle::image_reader

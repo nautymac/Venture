@@ -17,6 +17,7 @@
 #include <thread>
 
 #include "android/framework_bridge.h"
+#include "android/hardware_buffer.h"
 #include "android/input.h"
 #include "android/looper.h"
 #include "android/native_activity.h"
@@ -586,6 +587,8 @@ GuestAddr from_hardware_buffer(void*, jobject object) {
   GuestAddr result = 0;
   if (method && env->IsInstanceOf(object, cls)) result = static_cast<GuestAddr>(env->CallLongMethod(object, method));
   if (cls) env->DeleteLocalRef(cls);
+  if (result && !android::expose_hardware_buffer(result))
+    log::warn("media", "AHardwareBuffer_fromHardwareBuffer: the buffer's frame was not uploaded");
   return result;
 }
 jobject to_hardware_buffer(void*, GuestAddr buffer) {

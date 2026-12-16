@@ -130,6 +130,12 @@ std::string describe(const XrCompositionLayerBaseHeader& layer, const LayerLayou
       text += " " + chain_text(reinterpret_cast<const XrCompositionLayerCubeKHR&>(layer).swapchain, queries);
     if (!s.geometry.empty()) text += " " + s.geometry;
   }
+  auto* node = static_cast<const XrBaseInStructure*>(layer.next);
+  for (unsigned depth = 0; node && depth < kMaxChain; ++depth, node = node->next)
+    if (node->type == XR_TYPE_COMPOSITION_LAYER_IMAGE_LAYOUT_FB &&
+        (reinterpret_cast<const XrCompositionLayerImageLayoutFB*>(node)->flags &
+         XR_COMPOSITION_LAYER_IMAGE_LAYOUT_VERTICAL_FLIP_BIT_FB))
+      text += " vertical flip";
   if (each_chained(layer.next, [&](XrStructureType type) { text += " +" + chained(type, queries); }))
     text += " +...";
   return text;

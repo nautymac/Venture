@@ -24,6 +24,7 @@
 #include "gfx/shared_texture.h"
 #include "av_telemetry.h"
 #include "gfx/a32_handles.h"
+#include "gfx/window_picture.h"
 #include "hle/gles/gles_state.h"
 
 namespace venture::gfx {
@@ -36,6 +37,8 @@ struct Surface {
   EGLint render_buffer = EGL_BACK_BUFFER;
   std::shared_ptr<FramebufferPool> framebuffer_pool;
   std::int64_t timestamp_ns = std::numeric_limits<std::int64_t>::min();
+  WindowPictures pictures;        // GPU frames, for consumers that import them
+  bool pictures_failed = false;
   ~Surface() {
     if (window) android::release(window);
   }
@@ -507,6 +510,18 @@ EGLBoolean guest_eglSwapBuffers(EGLDisplay d, EGLSurface s) {
         image = share_framebuffer(surface->framebuffer_pool, width, height);
         // Errors from a rejected internal import are not guest GL errors.
         for (int i = 0; i < 8 && angle_function<PFNGLGETERRORPROC>("glGetError")() != GL_NO_ERROR; ++i) {}
+      }
+      // Any other consumer that imports shared images (an ImageReader) takes
+      // a top-down GPU picture instead of 7680x2160 frames read back.
+      if (!image && !window->fixed_consumer_extent && version >= 3 && !surface->pictures_failed &&
+          android::window_shared_image_consumer(window)) {
+        std::string why;
+        image = surface->pictures.take(width, height, &why);
+        for (int i = 0; i < 8 && angle_function<PFNGLGETERRORPROC>("glGetError")() != GL_NO_ERROR; ++i) {}
+        if (!image && !why.empty() && why != "no free exported image") {
+          surface->pictures_failed = true;
+          log::warn("egl", "Surface frames go through system memory: {}", why);
+        }
       }
       if (!image) {
         rgba.resize(std::size_t(width) * height * 4);

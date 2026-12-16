@@ -1302,6 +1302,10 @@ TEST_CASE("Vulkan Android hardware buffers share GPU payloads through allocation
   VkExternalFormatANDROID external_format{VK_STRUCTURE_TYPE_EXTERNAL_FORMAT_ANDROID, nullptr, format.externalFormat};
   VkImage external_image = make_image(VK_FORMAT_UNDEFINED, VK_IMAGE_USAGE_SAMPLED_BIT, &external_format);
   VkDeviceMemory external_memory = import(external_image, other);
+  // Photon's video player names the equivalent format too, as Quest's driver allows.
+  VkImage both_formats_image = make_image(VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_SAMPLED_BIT, &external_format);
+  REQUIRE(both_formats_image);
+  call("vkDestroyImage", device, both_formats_image, nullptr);
   VkSamplerYcbcrConversionCreateInfo conversion_info{VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_CREATE_INFO,
                                                      &external_format, VK_FORMAT_UNDEFINED,
                                                      format.suggestedYcbcrModel, format.suggestedYcbcrRange,

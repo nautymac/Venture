@@ -107,6 +107,10 @@ public class ConnectivityManager {
     Network network = getActiveNetwork();
     return network == null ? null : new NetworkInfo(network.type, true);
   }
+  // Deprecated since API 23: every network type the device has, here the mobile, Wi-Fi and Ethernet ones.
+  public NetworkInfo[] getAllNetworkInfo() {
+    return new NetworkInfo[] {getNetworkInfo(TYPE_MOBILE), getNetworkInfo(TYPE_WIFI), getNetworkInfo(TYPE_ETHERNET)};
+  }
   public NetworkInfo getNetworkInfo(Network network) {
     return network != null && network == getActiveNetwork() ? new NetworkInfo(network.type, true) : null;
   }

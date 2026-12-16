@@ -1,7 +1,10 @@
 package android.graphics;
 public final class Bitmap implements android.os.Parcelable {
   public enum Config { ALPHA_8, RGB_565, ARGB_4444, ARGB_8888, RGBA_F16, HARDWARE }
-  final java.awt.image.BufferedImage image;
+  private final java.awt.image.BufferedImage image;  // null for a HARDWARE bitmap
+  // A HARDWARE bitmap's own reference to the wrapped buffer, whose pixels may change.
+  private final android.hardware.HardwareBuffer hardware;
+  private final int width, height;
   private final boolean mutable;
   private boolean recycled;
   public Bitmap(java.awt.image.BufferedImage i) {
@@ -10,12 +13,55 @@ public final class Bitmap implements android.os.Parcelable {
   private Bitmap(java.awt.image.BufferedImage i, boolean mutable) {
     image = java.util.Objects.requireNonNull(i);
     this.mutable = mutable;
+    hardware = null;
+    width = i.getWidth();
+    height = i.getHeight();
+  }
+  private Bitmap(android.hardware.HardwareBuffer buffer) {
+    image = null;
+    mutable = false;
+    hardware = android.hardware.HardwareBuffer.ventureWrap(buffer.ventureNativeBuffer());
+    width = buffer.getWidth();
+    height = buffer.getHeight();
+  }
+  // API 29: a bitmap over the buffer itself, without a copy; pixels are read as sRGB.
+  public static Bitmap wrapHardwareBuffer(android.hardware.HardwareBuffer hardwareBuffer, ColorSpace colorSpace) {
+    if ((hardwareBuffer.getUsage() & android.hardware.HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE) == 0)
+      throw new IllegalArgumentException("usage flags must contain USAGE_GPU_SAMPLED_IMAGE.");
+    int format = hardwareBuffer.getFormat();
+    if (format != android.hardware.HardwareBuffer.RGBA_8888 && format != android.hardware.HardwareBuffer.RGBX_8888)
+      throw new UnsupportedOperationException("HardwareBuffer bitmap format 0x" + Integer.toHexString(format));
+    return new Bitmap(hardwareBuffer);
+  }
+  public Config getConfig() { return hardware != null ? Config.HARDWARE : Config.ARGB_8888; }
+  // API 31.
+  public android.hardware.HardwareBuffer getHardwareBuffer() {
+    if (recycled) throw new IllegalStateException("Can't getHardwareBuffer from a recycled bitmap");
+    if (hardware == null) throw new IllegalStateException("Bitmap does not have a HardwareBuffer");
+    return android.hardware.HardwareBuffer.ventureWrap(hardware.ventureNativeBuffer());
+  }
+  // The wrapped buffer's handle, 0 for other bitmaps.
+  long hardwareBuffer() { return hardware == null || recycled ? 0 : hardware.ventureNativeBuffer(); }
+  // The pixels; a HARDWARE bitmap's are read from its buffer each time.
+  java.awt.image.BufferedImage image() {
+    if (hardware == null) return image;
+    int[] pixels = com.venture.runtime.NativeHost.hardwareBufferPixels(hardware.ventureNativeBuffer());
+    if (pixels == null)
+      throw new UnsupportedOperationException("This HardwareBuffer's pixels cannot be read on the host");
+    var copy = new java.awt.image.BufferedImage(width, height, java.awt.image.BufferedImage.TYPE_INT_ARGB);
+    copy.getRaster().setDataElements(0, 0, width, height, pixels);
+    return copy;
+  }
+  private void checkPixelAccess(String call) {
+    if (recycled) throw new IllegalStateException("Can't call " + call + " on a recycled bitmap");
+    if (hardware != null)
+      throw new IllegalStateException("unable to " + call + ", pixel access is not supported on Config#HARDWARE bitmaps");
   }
   public int getWidth() {
-    return image.getWidth();
+    return width;
   }
   public int getHeight() {
-    return image.getHeight();
+    return height;
   }
   public boolean isRecycled() {
     return recycled;
@@ -25,11 +71,11 @@ public final class Bitmap implements android.os.Parcelable {
   }
   public void recycle() {
     recycled = true;
-    image.flush();
+    if (image != null) image.flush();
+    if (hardware != null) hardware.close();
   }
   public int getPixel(int x, int y) {
-    if (recycled)
-      throw new IllegalStateException("Bitmap recycled");
+    checkPixelAccess("getPixel()");
     return image.getRGB(x, y);
   }
   public void setPixel(int x, int y, int color) {
@@ -76,11 +122,11 @@ public final class Bitmap implements android.os.Parcelable {
     if (quality < 0 || quality > 100) throw new IllegalArgumentException("quality must be 0..100");
     java.util.Objects.requireNonNull(stream);
     try {
-      if (format != CompressFormat.JPEG) return javax.imageio.ImageIO.write(image, "png", stream);
+      if (format != CompressFormat.JPEG) return javax.imageio.ImageIO.write(image(), "png", stream);
       // JPEG has no alpha: Android composites onto black.
       var rgb = new java.awt.image.BufferedImage(getWidth(), getHeight(), java.awt.image.BufferedImage.TYPE_INT_RGB);
       var g = rgb.createGraphics();
-      try { g.drawImage(image, 0, 0, null); } finally { g.dispose(); }
+      try { g.drawImage(image(), 0, 0, null); } finally { g.dispose(); }
       var writer = javax.imageio.ImageIO.getImageWritersByFormatName("jpeg").next();
       var params = writer.getDefaultWriteParam();
       params.setCompressionMode(javax.imageio.ImageWriteParam.MODE_EXPLICIT);
@@ -106,7 +152,7 @@ public final class Bitmap implements android.os.Parcelable {
     try {
       g.setRenderingHint(java.awt.RenderingHints.KEY_INTERPOLATION, filter
           ? java.awt.RenderingHints.VALUE_INTERPOLATION_BILINEAR : java.awt.RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
-      g.drawImage(src.image, 0, 0, width, height, null);
+      g.drawImage(src.image(), 0, 0, width, height, null);
     } finally {
       g.dispose();
     }
@@ -116,7 +162,7 @@ public final class Bitmap implements android.os.Parcelable {
   }
   // ARGB_8888 pixels in Android's memory order: R, G, B, A bytes, premultiplied.
   public void copyPixelsFromBuffer(java.nio.Buffer src) {
-    if (recycled) throw new IllegalStateException("Bitmap recycled");
+    checkPixelAccess("copyPixelsFromBuffer()");
     if (!mutable) throw new IllegalStateException("Bitmap is immutable");
     int w = getWidth(), h = getHeight();
     if (!(src instanceof java.nio.ByteBuffer bytes)) throw new RuntimeException("unsupported Buffer subclass");
@@ -136,7 +182,7 @@ public final class Bitmap implements android.os.Parcelable {
     }
   }
   public void copyPixelsToBuffer(java.nio.Buffer dst) {
-    if (recycled) throw new IllegalStateException("Bitmap recycled");
+    checkPixelAccess("copyPixelsToBuffer()");
     int w = getWidth(), h = getHeight();
     if (!(dst instanceof java.nio.ByteBuffer bytes)) throw new RuntimeException("unsupported Buffer subclass");
     if (bytes.remaining() < w * h * 4) throw new RuntimeException("Buffer not large enough for pixels");
@@ -156,7 +202,7 @@ public final class Bitmap implements android.os.Parcelable {
   public void writeToParcel(android.os.Parcel out, int flags) {
     if (recycled) throw new IllegalStateException("Can't parcel a recycled bitmap");
     int w = getWidth(), h = getHeight();
-    int[] pixels = image.getRGB(0, 0, w, h, null, 0, w);
+    int[] pixels = image().getRGB(0, 0, w, h, null, 0, w);
     var bytes = java.nio.ByteBuffer.allocate(pixels.length * 4);
     bytes.asIntBuffer().put(pixels);
     out.writeInt(w);
