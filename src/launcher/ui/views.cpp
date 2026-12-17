@@ -3434,6 +3434,7 @@ void App::draw_settings() {
     gap(20);
   }
 
+#ifndef __ANDROID__  // this build never updates itself (check_update)
   // Venture's own updates, everywhere: the channel applies to the APK too.
   if (options_.smoke_view.starts_with("settings-updates")) ImGui::SetScrollHereY(0.0f);
   // i18n: Settings section: checking for new Venture versions and which kind it offers.
@@ -3461,6 +3462,7 @@ void App::draw_settings() {
   ImGui::Dummy({0, 0});  // the last row keeps its bottom padding
   end_card();
   gap(20);
+#endif
 
   heading(tr("Troubleshooting"));
   begin_card("diagnostics", w, {22, 2});
