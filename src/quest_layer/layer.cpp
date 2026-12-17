@@ -2,6 +2,7 @@
 
 #include "quest_layer/frame_timing.h"
 #include "quest_layer/stereo_images.h"
+#include "quest_layer/layer_fix.h"
 #include "quest_layer/records.h"
 #ifdef __ANDROID__
 #include "quest_layer/android_overlay.h"
@@ -63,6 +64,7 @@ struct Instance {
   bool show_stats = false;
   std::unique_ptr<AndroidOverlay> stats;
 #endif
+  std::unique_ptr<LayerFix> layer_fix;  // PICO's compositor only
   std::vector<const controls::Profile*> host_profiles;
   const DeviceIdentity* device = &native_device_identity();
   bool runtime_local_floor = false;              // XR_EXT_local_floor enabled downstream
@@ -424,7 +426,9 @@ XRAPI_ATTR XrResult XRAPI_CALL end_frame(XrSession session, const XrFrameEndInfo
   if (instance->stats && session == instance->timing_session)
     info = instance->stats->append(info, display_rate(*instance));
 #endif
+  if (instance->layer_fix) info = instance->layer_fix->apply(info);
   const auto result = instance->end_frame(session, info);
+  if (instance->layer_fix) instance->layer_fix->undo();
 #ifdef VENTURE_TEST_XR_FALLBACKS
   VENTURE_QUEST_RECORD_ONCE("Test xrEndFrame result=" + std::to_string(result));
   if (XR_FAILED(result)) {
@@ -1453,8 +1457,11 @@ XRAPI_ATTR XrResult XRAPI_CALL create_api_layer_instance(const XrInstanceCreateI
     std::string line = "created";
     XrInstanceProperties properties{XR_TYPE_INSTANCE_PROPERTIES};
     const auto get_properties = resolve<PFN_xrGetInstanceProperties>(next, *handle, "xrGetInstanceProperties");
-    if (get_properties && XR_SUCCEEDED(get_properties(*handle, &properties)))
+    if (get_properties && XR_SUCCEEDED(get_properties(*handle, &properties))) {
       line += std::string(" on ") + properties.runtimeName + " " + version_text(properties.runtimeVersion);
+      if (std::string_view(properties.runtimeName).starts_with("Pico"))
+        state->layer_fix = std::make_unique<LayerFix>(LayerFix::kNoSettings);
+    }
     if (state->lowered)
       line += std::string("; at OpenXR 1.0, the runtime's version: the layer answers xrLocateSpaces and LOCAL_FLOOR") +
               (state->runtime_local_floor ? " (with the runtime's XR_EXT_local_floor)" : " (from STAGE)");

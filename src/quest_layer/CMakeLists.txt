@@ -41,7 +41,7 @@ endforeach()
 file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/generated/quest_layer/extensions.inc"
   CONTENT "// Generated from VENTURE_QUEST_LAYER_EXTENSIONS (src/quest_layer/CMakeLists.txt).\n${venture_quest_layer_code}")
 
-add_library(venture_quest_layer_core STATIC layer.cpp records.cpp frame_timing.cpp
+add_library(venture_quest_layer_core STATIC layer.cpp layer_fix.cpp records.cpp frame_timing.cpp
   ${PROJECT_SOURCE_DIR}/src/runtime/core/device_identity.cpp)
 target_include_directories(venture_quest_layer_core PRIVATE ${PROJECT_SOURCE_DIR}/src/runtime)
 target_include_directories(venture_quest_layer_core PUBLIC ${PROJECT_SOURCE_DIR}/src

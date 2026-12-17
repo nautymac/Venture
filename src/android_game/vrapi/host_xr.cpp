@@ -9,6 +9,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "android_game/game_log.h"
@@ -179,6 +180,20 @@ void initialize(HostXr &h, JavaVM *vm, jobject activity) {
   log::info("xr", "Host runtime {} with {} of its {} extensions", h.runtime_name, h.enabled_extensions.size(),
             h.available_extensions.size());
 }
+
+// PICO's runtime empties the calling thread's event queue while it starts, as
+// native_app_glue would: a NativeActivity game, which calls VrApi from the thread
+// that owns that queue before it listens, then never hears that it was started,
+// resumed and given a window, and waits for ever. A thread of its own has no queue.
+void initialize_apart(HostXr &h, JavaVM *vm, jobject activity) {
+  std::thread([&] {
+    JNIEnv *env = nullptr;
+    JavaVMAttachArgs args{JNI_VERSION_1_6, "OpenXR start", nullptr};
+    const bool attached = vm->AttachCurrentThread(&env, &args) == JNI_OK;
+    initialize(h, vm, activity);
+    if (attached) vm->DetachCurrentThread();
+  }).join();
+}
 }  // namespace
 
 HostXr &host_xr() {
@@ -191,7 +206,7 @@ HostXr &host_xr() {
   if (!started) {
     if (auto *vm = vrapi_native::java_vm()) {
       started = true;
-      initialize(h, vm, vrapi_native::activity());
+      initialize_apart(h, vm, vrapi_native::activity());
       if (!h.available) log::warn("xr", "VR is unavailable: {}", h.error);
     }
   }
