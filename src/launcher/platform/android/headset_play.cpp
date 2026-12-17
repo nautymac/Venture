@@ -616,6 +616,9 @@ void play(const library::Install& install, const std::string& account, const fs:
                                    {"DEVICE", std::string(product->device)},
                                    {"PRODUCT", std::string(product->name)}};
     }
+  // Photon turns its screen with what the pointer does: eyes that wander over the
+  // video took it along. The hand points there.
+  if (plan.package == "com.interdime.photon" && str(effective, "hands") != "off") effective["hands"] = "hands";
   paths::atomic_write(config, effective.dump());
   if (str(effective, "headsetRun") != "install")
     return play_here(install, apk, config, account, data, std::move(assets), stop, status);
