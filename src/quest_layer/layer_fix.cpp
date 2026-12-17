@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "quest_layer/layer_fix.h"
 
+#include <algorithm>
 #include <cstdlib>
+#include <cstring>
 #include <format>
 
 #ifdef __ANDROID__
@@ -30,8 +32,8 @@ std::string describe(const XrCompositionLayerBaseHeader& layer) {
   std::string text = std::format("type {} flags {:#x}", int(layer.type), std::uint64_t(layer.layerFlags));
   if (layer.type == XR_TYPE_COMPOSITION_LAYER_QUAD) {
     const auto& quad = reinterpret_cast<const XrCompositionLayerQuad&>(layer);
-    text = std::format("quad flags {:#x} eye {} rect {}x{}+{}+{} size {:.2f}x{:.2f} z {:.2f}", std::uint64_t(layer.layerFlags),
-                       int(quad.eyeVisibility), quad.subImage.imageRect.extent.width,
+    text = std::format("quad flags {:#x} eye {} index {} rot {:.3f},{:.3f},{:.3f},{:.3f} rect {}x{}+{}+{} size {:.2f}x{:.2f} z {:.2f}", std::uint64_t(layer.layerFlags),
+                       int(quad.eyeVisibility), quad.subImage.imageArrayIndex, quad.pose.orientation.x, quad.pose.orientation.y, quad.pose.orientation.z, quad.pose.orientation.w, quad.subImage.imageRect.extent.width,
                        quad.subImage.imageRect.extent.height, quad.subImage.imageRect.offset.x,
                        quad.subImage.imageRect.offset.y, quad.size.width, quad.size.height, quad.pose.position.z);
   } else if (layer.type == XR_TYPE_COMPOSITION_LAYER_PROJECTION) {
@@ -122,7 +124,7 @@ const XrFrameEndInfo* LayerFix::apply(const XrFrameEndInfo* info) {
   record(*info);
   {
     std::lock_guard lock(mutex_);
-    if (!changes_ && external_.empty()) return info;
+    if (!changes_ && external_.empty() && sizes_.empty()) return info;
   }
   const auto has = [&](Change change) { return (changes_ & change) != 0; };
   layers_.clear();
@@ -135,6 +137,12 @@ const XrFrameEndInfo* LayerFix::apply(const XrFrameEndInfo* info) {
       continue;
     }
     const bool main = layer->type == XR_TYPE_COMPOSITION_LAYER_PROJECTION;
+    if (main) {
+      const auto& eyes = reinterpret_cast<const XrCompositionLayerProjection&>(*layer);
+      for (std::uint32_t eye = 0; eyes.views && eye < eyes.viewCount; ++eye) fit(eyes.views[eye].subImage);
+    } else if (layer->type == XR_TYPE_COMPOSITION_LAYER_QUAD) {
+      fit(reinterpret_cast<const XrCompositionLayerQuad&>(*layer).subImage);
+    }
     if (main && has(kNoProjection)) continue;
     if (layer->type == XR_TYPE_COMPOSITION_LAYER_PASSTHROUGH_FB && has(kNoPassthrough)) continue;
     bool video = false;
@@ -148,6 +156,21 @@ const XrFrameEndInfo* LayerFix::apply(const XrFrameEndInfo* info) {
     if (layer->type == XR_TYPE_COMPOSITION_LAYER_QUAD) {
       const auto& quad = reinterpret_cast<const XrCompositionLayerQuad&>(*layer);
       if (has(video ? kNoVideo : kNoOthers)) continue;
+      const auto look = [&](XrEyeVisibility eye) {
+        auto* at = const_cast<XrEyeVisibility*>(&quad.eyeVisibility);
+        eyes_.push_back({at, *at});
+        *at = eye;
+      };
+      const bool panel = quad.eyeVisibility == XR_EYE_VISIBILITY_BOTH;
+      if (!panel && has(kQuadsBoth)) look(XR_EYE_VISIBILITY_BOTH);
+      if (has(kNoChromatic)) flags(*layer, layer->layerFlags & ~XR_COMPOSITION_LAYER_CORRECT_CHROMATIC_ABERRATION_BIT);
+      if (panel && has(kPanelLeft)) look(XR_EYE_VISIBILITY_LEFT);
+      if (panel && has(kPanelChromatic))
+        flags(*layer, layer->layerFlags | XR_COMPOSITION_LAYER_CORRECT_CHROMATIC_ABERRATION_BIT);
+      if (panel && has(kPanelFirst)) {
+        layers_.insert(layers_.begin(), layer);
+        continue;
+      }
       if (video && has(kVideoBoth)) {
         if (quad.eyeVisibility == XR_EYE_VISIBILITY_RIGHT) continue;
         auto* at = const_cast<XrEyeVisibility*>(&quad.eyeVisibility);
@@ -184,6 +207,39 @@ const XrFrameEndInfo* LayerFix::apply(const XrFrameEndInfo* info) {
     layers_.push_back(layer);
   }
   layers_.insert(layers_.end(), last.begin(), last.end());
+  if (changes_ >> 21 & 31) {
+    const XrCompositionLayerQuad *panel = nullptr, *other = nullptr, *first = nullptr;
+    const auto quad = [](const XrCompositionLayerBaseHeader* layer) {
+      return layer && layer->type == XR_TYPE_COMPOSITION_LAYER_QUAD ? reinterpret_cast<const XrCompositionLayerQuad*>(layer)
+                                                                    : nullptr;
+    };
+    for (const auto* layer : layers_)
+      if (const auto* one = quad(layer)) {
+        (one->eyeVisibility == XR_EYE_VISIBILITY_BOTH ? panel : other) = one;
+        if (!first && one->eyeVisibility != XR_EYE_VISIBILITY_BOTH) first = one;
+      }
+    if (panel && other) {
+      made_.clear();
+      made_.reserve(layers_.size());
+      for (auto& layer : layers_) {
+        const auto* one = quad(layer);
+        if (!one) continue;
+        auto copy = *one;
+        if (one != panel && has(kPanelPicture)) copy.subImage = panel->subImage;
+        if (one != panel && has(kPanelChain)) copy.subImage.swapchain = panel->subImage.swapchain;
+        if (one == panel && has(kOthersPicture)) copy.subImage = first->subImage, copy.size = {0.8f, 0.45f}, copy.pose.position.y = -0.1f;
+        if (one == panel && has(kPanelPlace)) copy.space = other->space, copy.pose = other->pose, copy.size = other->size;
+        if (one != panel && has(kOthersPlace)) {
+          copy.space = panel->space;
+          copy.pose = panel->pose;
+          copy.pose.position.y = -0.1f;
+          copy.size = {0.8f, 0.45f};
+        }
+        made_.push_back(copy);
+        layer = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&made_.back());
+      }
+    }
+  }
   info_ = *info;
   info_.layerCount = std::uint32_t(layers_.size());
   info_.layers = layers_.data();
@@ -197,6 +253,39 @@ void LayerFix::external(XrSwapchain chain, bool ready) {
 void LayerFix::forget(XrSwapchain chain) {
   std::lock_guard lock(mutex_);
   external_.erase(chain);
+  sizes_.erase(chain);
+}
+void LayerFix::size(XrSwapchain chain, std::uint32_t width, std::uint32_t height) {
+  std::lock_guard lock(mutex_);
+  sizes_[chain] = {std::int32_t(width), std::int32_t(height)};
+}
+
+std::pair<std::uint32_t, std::uint32_t> LayerFix::size_of(XrSwapchain chain, const XrRect2Di& shown) {
+  std::lock_guard lock(mutex_);
+  const auto found = sizes_.find(chain);
+  const auto size = found == sizes_.end() ? shown.extent : found->second;
+  return {std::uint32_t(size.width), std::uint32_t(size.height)};
+}
+
+void LayerFix::fit(const XrSwapchainSubImage& image) {
+  XrExtent2Di size;
+  {
+    std::lock_guard lock(mutex_);
+    const auto found = sizes_.find(image.swapchain);
+    if (found == sizes_.end()) return;
+    size = found->second;
+  }
+  auto rect = image.imageRect;
+  rect.offset.x = std::clamp(rect.offset.x, 0, size.width - 1);
+  rect.offset.y = std::clamp(rect.offset.y, 0, size.height - 1);
+  rect.extent.width = std::min(rect.extent.width, size.width - rect.offset.x);
+  rect.extent.height = std::min(rect.extent.height, size.height - rect.offset.y);
+  if (std::memcmp(&rect, &image.imageRect, sizeof(rect)) == 0) return;
+  VENTURE_QUEST_RECORD_ONCE(std::format("layers: a picture of {}x{} was said to be {}x{}", size.width, size.height,
+                                        image.imageRect.extent.width, image.imageRect.extent.height));
+  auto* at = const_cast<XrRect2Di*>(&image.imageRect);
+  rects_.push_back({at, *at});
+  *at = rect;
 }
 
 void LayerFix::undo() {
@@ -204,6 +293,8 @@ void LayerFix::undo() {
   for (auto it = flags_.rbegin(); it != flags_.rend(); ++it) *it->at = it->was;
   for (auto it = eyes_.rbegin(); it != eyes_.rend(); ++it) *it->at = it->was;
   eyes_.clear();
+  for (auto it = rects_.rbegin(); it != rects_.rend(); ++it) *it->at = it->was;
+  rects_.clear();
   links_.clear();
   flags_.clear();
 }

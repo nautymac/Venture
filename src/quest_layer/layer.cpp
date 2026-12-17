@@ -5,6 +5,7 @@
 #include "quest_layer/layer_fix.h"
 #include "quest_layer/records.h"
 #ifdef __ANDROID__
+#include "quest_layer/peek.h"
 #include "quest_layer/surface_relay.h"
 #include <sys/system_properties.h>
 #endif
@@ -22,8 +23,15 @@
 #include "runtime/xr/sampler_types.h"
 #endif
 #ifdef __ANDROID__
+#ifndef XR_USE_GRAPHICS_API_VULKAN  // xr/api.h, which hands.h needs
+#define XR_USE_GRAPHICS_API_VULKAN
+#endif
+#include <vulkan/vulkan.h>
 #include <openxr/openxr_platform.h>
 #endif
+
+#include "xr/hands.h"
+#include "xr/math.h"
 
 #include <algorithm>
 #include <atomic>
@@ -118,6 +126,29 @@ struct Instance {
 };
 
 std::mutex mutex;
+struct Hand {
+  Instance* instance = nullptr;
+  XrSpace head = XR_NULL_HANDLE;
+  bool left = false;
+  std::array<bool, 4> pinching{};
+  bool was = false;
+};
+std::map<XrHandTrackerEXT, Hand> hands;  // with XR_FB_hand_tracking_aim answered here
+
+// A pose at the hand whose -Z points away from that side's shoulder, which
+// follows the arm as Meta's does and, unlike the palm, stays still in a pinch.
+XrPosef point_from_shoulder(const XrPosef& head, const XrVector3f& hand, bool left) {
+  const auto ahead = xr::rotate(head.orientation, {0, 0, -1});
+  const float flat = std::hypot(ahead.x, ahead.z);
+  const float x = flat > 0.01f ? ahead.x / flat : 0, z = flat > 0.01f ? ahead.z / flat : -1;
+  const float side = left ? -0.16f : 0.16f;
+  const XrVector3f shoulder{head.position.x - z * side, head.position.y - 0.18f, head.position.z + x * side};
+  const XrVector3f way{hand.x - shoulder.x, hand.y - shoulder.y, hand.z - shoulder.z};
+  const float yaw = std::atan2(-way.x, -way.z), pitch = std::atan2(way.y, std::hypot(way.x, way.z));
+  const XrQuaternionf turn{0, std::sin(yaw / 2), 0, std::cos(yaw / 2)};
+  const XrQuaternionf lift{std::sin(pitch / 2), 0, 0, std::cos(pitch / 2)};
+  return {xr::multiply(turn, lift), hand};
+}
 std::unordered_map<XrInstance, std::unique_ptr<Instance>> instances;
 std::unordered_map<XrSession, Instance*> sessions;
 std::set<XrSession> collecting_metrics;  // protected by mutex, cleared in forget_session
@@ -447,6 +478,23 @@ XRAPI_ATTR XrResult XRAPI_CALL end_frame(XrSession session, const XrFrameEndInfo
     for (const auto& [chain, relay] : instance->relays) {
       relay->update();
       instance->layer_fix->external(chain, relay->shown());
+    }
+  }
+#endif
+#ifdef __ANDROID__
+  if (static std::atomic<unsigned> frames{0}; instance->layer_fix && info && frames.fetch_add(1) % 270 == 269) {
+    char on[PROP_VALUE_MAX]{};
+    if (__system_property_get("debug.venture.peek", on) > 0 && on[0] == '1') {
+      std::set<XrSwapchain> seen;
+      for (std::uint32_t i = 0; i < info->layerCount; ++i) {
+        const auto* layer = info->layers[i];
+        if (!layer || layer->type != XR_TYPE_COMPOSITION_LAYER_QUAD) continue;
+        const auto& image = reinterpret_cast<const XrCompositionLayerQuad*>(layer)->subImage;
+        if (!seen.insert(image.swapchain).second) continue;
+        const auto [width, height] = instance->layer_fix->size_of(image.swapchain, image.imageRect);
+        peek(instance->handle, instance->next, instance->vulkan, image.swapchain, width, height,
+             instance->relays.contains(image.swapchain) ? "relay" : "quad");
+      }
     }
   }
 #endif
@@ -859,6 +907,20 @@ XRAPI_ATTR XrResult XRAPI_CALL create_swapchain(XrSession session, const XrSwapc
                               instance->stereo_target_created.load(std::memory_order_relaxed)))
     VENTURE_QUEST_RECORD_ONCE(std::string("shim: supplied storage for an unused stereo attachment"));
   const auto result = create(session, &plain, out);
+  if (XR_SUCCEEDED(result) && out && instance->layer_fix) {
+    instance->layer_fix->size(*out, plain.width, plain.height);
+    static std::atomic<int> written{0};
+    if (written.fetch_add(1, std::memory_order_relaxed) < 24) {
+      std::string line = "swapchain " + std::to_string(plain.width) + "x" + std::to_string(plain.height) + " format " +
+                         std::to_string(plain.format) + " create " + std::to_string(plain.createFlags) + " usage " +
+                         std::to_string(plain.usageFlags) + " samples " + std::to_string(plain.sampleCount) + " faces " +
+                         std::to_string(plain.faceCount) + " layers " + std::to_string(plain.arraySize) + " mips " +
+                         std::to_string(plain.mipCount);
+      for (auto* next = static_cast<const XrBaseInStructure*>(plain.next); next; next = next->next)
+        line += " +" + std::to_string(int(next->type));
+      records::write(line);
+    }
+  }
   if (XR_SUCCEEDED(result) && info->width && info->height && info->arraySize == 2 && info->faceCount == 1 &&
       (info->usageFlags & XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT))
     instance->stereo_target_created.store(true, std::memory_order_relaxed);
@@ -875,6 +937,35 @@ XRAPI_ATTR XrResult XRAPI_CALL create_swapchain(XrSession session, const XrSwapc
 }
 
 #ifdef __ANDROID__
+// PICO's compositor draws with OpenGL and takes a Vulkan game's sampler state as
+// it is: VK_COMPONENT_SWIZZLE_IDENTITY is GL_ZERO there, and the layers OVRPlugin
+// has set up this way lose all their colour. What a runtime does without the
+// state is what the games ask for, so it stays here.
+XRAPI_ATTR XrResult XRAPI_CALL update_pico_swapchain(XrSwapchain swapchain, const XrSwapchainStateBaseHeaderFB* state) {
+  if (!state) return XR_ERROR_VALIDATION_FAILURE;
+  Instance* instance = nullptr;
+  bool known = false, relayed = false;
+  {
+    std::lock_guard lock(mutex);
+    instance = newest;
+    known = chains.contains(swapchain);
+  }
+  if (!instance) return XR_ERROR_HANDLE_INVALID;
+  {
+    std::lock_guard lock(instance->relay_mutex);
+    relayed = instance->relays.contains(swapchain);
+  }
+  char forwarded[PROP_VALUE_MAX]{};  // debug.venture.sampler=1: as the game has it, for comparison
+  const bool native = __system_property_get("debug.venture.sampler", forwarded) > 0 && forwarded[0] == '1';
+  if (relayed || (state->type == XR_TYPE_SWAPCHAIN_STATE_SAMPLER_VULKAN_FB && !native)) {
+    VENTURE_QUEST_RECORD_ONCE(std::string("shim: sampler state kept from the runtime, which would lose the colours"));
+    return XR_SUCCESS;
+  }
+  if (known) return update_swapchain(swapchain, state);
+  const auto update = resolve<PFN_xrUpdateSwapchainFB>(instance->next, instance->handle, "xrUpdateSwapchainFB");
+  return update ? update(swapchain, state) : XR_ERROR_FUNCTION_UNSUPPORTED;
+}
+
 XRAPI_ATTR XrResult XRAPI_CALL create_android_surface(XrSession session, const XrSwapchainCreateInfo* info,
                                                       XrSwapchain* out, jobject* surface) {
   auto* instance = find_session(session);
@@ -933,6 +1024,90 @@ XRAPI_ATTR XrResult XRAPI_CALL destroy_any_swapchain(XrSwapchain swapchain) {
   return destroy ? destroy(swapchain) : XR_ERROR_HANDLE_INVALID;
 }
 #endif
+
+// XR_FB_hand_tracking_aim on a runtime that only tracks the joints: how far each
+// finger pinches, and where the hand points.
+XRAPI_ATTR XrResult XRAPI_CALL create_hand_tracker(XrSession session, const XrHandTrackerCreateInfoEXT* info,
+                                                   XrHandTrackerEXT* out) {
+  auto* instance = find_session(session);
+  if (!instance) return XR_ERROR_HANDLE_INVALID;
+  const auto create = resolve<PFN_xrCreateHandTrackerEXT>(instance->next, instance->handle, "xrCreateHandTrackerEXT");
+  if (!create) return XR_ERROR_FUNCTION_UNSUPPORTED;
+  const auto result = create(session, info, out);
+  if (XR_SUCCEEDED(result) && info && out) {
+    XrSpace head = XR_NULL_HANDLE;
+    XrReferenceSpaceCreateInfo view{XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
+    view.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_VIEW;
+    view.poseInReferenceSpace.orientation.w = 1;
+    if (XR_FAILED(instance->create_reference_space(session, &view, &head))) head = XR_NULL_HANDLE;
+    std::lock_guard lock(mutex);
+    hands[*out] = {instance, head, info->hand == XR_HAND_LEFT_EXT, {}};
+  }
+  return result;
+}
+XRAPI_ATTR XrResult XRAPI_CALL destroy_hand_tracker(XrHandTrackerEXT tracker) {
+  Hand hand;
+  {
+    std::lock_guard lock(mutex);
+    const auto found = hands.find(tracker);
+    if (found == hands.end()) return XR_ERROR_HANDLE_INVALID;
+    hand = found->second;
+    hands.erase(found);
+  }
+  if (hand.head && hand.instance->destroy_space) hand.instance->destroy_space(hand.head);
+  const auto destroy =
+      resolve<PFN_xrDestroyHandTrackerEXT>(hand.instance->next, hand.instance->handle, "xrDestroyHandTrackerEXT");
+  return destroy ? destroy(tracker) : XR_ERROR_HANDLE_INVALID;
+}
+XRAPI_ATTR XrResult XRAPI_CALL locate_hand_joints(XrHandTrackerEXT tracker, const XrHandJointsLocateInfoEXT* info,
+                                                  XrHandJointLocationsEXT* out) {
+  Hand hand;
+  {
+    std::lock_guard lock(mutex);
+    const auto found = hands.find(tracker);
+    if (found == hands.end()) return XR_ERROR_HANDLE_INVALID;
+    hand = found->second;
+  }
+  const auto locate =
+      resolve<PFN_xrLocateHandJointsEXT>(hand.instance->next, hand.instance->handle, "xrLocateHandJointsEXT");
+  if (!locate) return XR_ERROR_FUNCTION_UNSUPPORTED;
+  if (!out || !info) return XR_ERROR_VALIDATION_FAILURE;
+  // The runtime does not know the aim structure; it stays out of its sight.
+  XrHandTrackingAimStateFB* aim = nullptr;
+  void** link = &out->next;
+  for (int depth = 0; *link && depth < 16; ++depth) {
+    auto* node = static_cast<XrBaseOutStructure*>(*link);
+    if (node->type == XR_TYPE_HAND_TRACKING_AIM_STATE_FB) {
+      aim = reinterpret_cast<XrHandTrackingAimStateFB*>(node);
+      break;
+    }
+    link = reinterpret_cast<void**>(&node->next);
+  }
+  if (aim) *link = aim->next;
+  const auto result = locate(tracker, info, out);
+  if (!aim) return result;
+  *link = aim;
+  if (XR_FAILED(result)) return result;
+  xr::hand_aim(*out, hand.pinching, *aim);
+  constexpr auto placed = XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
+  XrSpaceLocation head{XR_TYPE_SPACE_LOCATION};
+  if ((aim->status & XR_HAND_TRACKING_AIM_VALID_BIT_FB) && hand.head && hand.instance->locate_space &&
+      XR_SUCCEEDED(hand.instance->locate_space(hand.head, info->baseSpace, info->time, &head)) &&
+      (head.locationFlags & placed) == placed)
+    aim->aimPose = point_from_shoulder(head.pose, aim->aimPose.position, hand.left);
+  if (const bool index = hand.pinching[0]; index != hand.was) {
+    static std::atomic<int> written{0};
+    if (written.fetch_add(1, std::memory_order_relaxed) < 12)
+      records::write(std::string("hands: ") + (hand.left ? "left" : "right") + (index ? " pinches" : " lets go"));
+    hand.was = index;
+  }
+  std::lock_guard lock(mutex);
+  if (const auto found = hands.find(tracker); found != hands.end()) {
+    found->second.pinching = hand.pinching;
+    found->second.was = hand.was;
+  }
+  return result;
+}
 
 XRAPI_ATTR XrResult XRAPI_CALL get_instance_proc_addr(XrInstance handle, const char* name, PFN_xrVoidFunction* function);
 
@@ -1282,6 +1457,10 @@ PFN_xrVoidFunction intercept(const Instance& instance, std::string_view name) {
 #endif
 #ifdef __ANDROID__
   if (instance.layer_fix && name == "xrDestroySwapchain") return fn(&destroy_any_swapchain);
+  if (instance.layer_fix && name == "xrUpdateSwapchainFB" &&
+      (instance.emulates("XR_FB_swapchain_update_state") ||
+       resolve<PFN_xrUpdateSwapchainFB>(instance.next, instance.handle, "xrUpdateSwapchainFB")))
+    return fn(&update_pico_swapchain);
 #endif
   if (instance.destroy_chain && name == "xrDestroySwapchain") return fn(&destroy_swapchain);
   if (name == "xrGetRecommendedLayerResolutionMETA" && instance.emulates("XR_META_recommended_layer_resolution"))
@@ -1296,6 +1475,11 @@ PFN_xrVoidFunction intercept(const Instance& instance, std::string_view name) {
     if (name == "xrDestroyFoveationProfileFB") return fn(&destroy_profile);
   }
   if (name == "xrDestroySession") return fn(&destroy_session);
+  if (instance.emulates("XR_FB_hand_tracking_aim")) {
+    if (name == "xrCreateHandTrackerEXT") return fn(&create_hand_tracker);
+    if (name == "xrDestroyHandTrackerEXT") return fn(&destroy_hand_tracker);
+    if (name == "xrLocateHandJointsEXT") return fn(&locate_hand_joints);
+  }
   const bool emulated_refresh = instance.emulates("XR_FB_display_refresh_rate");
   // Every session's frame timing (frame_timing.h), and the display rate an
   // emulated XR_FB_display_refresh_rate reports.
@@ -1356,7 +1540,17 @@ XRAPI_ATTR XrResult XRAPI_CALL get_instance_proc_addr(XrInstance handle, const c
 XRAPI_ATTR XrResult XRAPI_CALL create_api_layer_instance(const XrInstanceCreateInfo* info,
                                                         const XrApiLayerCreateInfo* layer_info, XrInstance* handle) {
   if (!info || !layer_info || !layer_info->nextInfo || !handle) return XR_ERROR_INITIALIZATION_FAILED;
-  records::start(*info);
+  // With the game's activity, which Photon leaves out: the records and the game's
+  // settings are beside its files.
+  auto about = *info;
+#ifdef __ANDROID__
+  XrInstanceCreateInfoAndroidKHR known{XR_TYPE_INSTANCE_CREATE_INFO_ANDROID_KHR, info->next, activity_vm, activity_object};
+  bool given = false;
+  for (auto* next = static_cast<const XrBaseInStructure*>(info->next); next; next = next->next)
+    given |= next->type == XR_TYPE_INSTANCE_CREATE_INFO_ANDROID_KHR;
+  if (!given && activity_vm && activity_object) about.next = &known;
+#endif
+  records::start(about);
   {
     const auto& app = info->applicationInfo;
     std::vector<std::string_view> asked(info->enabledExtensionNames,
@@ -1368,7 +1562,7 @@ XRAPI_ATTR XrResult XRAPI_CALL create_api_layer_instance(const XrInstanceCreateI
   const auto* link = layer_info->nextInfo;
   auto state = std::make_unique<Instance>();
   try {
-    const auto [file, hz] = records::launch_context(*info);
+    const auto [file, hz] = records::launch_context(about);
     if (hz >= 30 && hz <= 240)
       state->display_period.store(std::llround(1e9 / hz), std::memory_order_relaxed);
     if (!file.empty() && std::filesystem::exists(file)) {

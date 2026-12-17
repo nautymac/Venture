@@ -16,10 +16,12 @@
 #include <array>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <type_traits>
 #include <utility>
+#include <sys/system_properties.h>
 #include <unistd.h>
 
 namespace venture::quest_layer {
@@ -265,10 +267,22 @@ struct AndroidOverlay::Panel {
       desc.usageFlags |= XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT;
       desc.format = select({VK_FORMAT_B8G8R8A8_SRGB, VK_FORMAT_R8G8B8A8_SRGB,
                             VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM});
+      char forced[PROP_VALUE_MAX]{};
+      if (__system_property_get("debug.venture.format", forced) > 0) desc.format = std::atoi(forced);
       red_first = desc.format == VK_FORMAT_R8G8B8A8_SRGB || desc.format == VK_FORMAT_R8G8B8A8_UNORM;
       if (!desc.format || !upload.open(vk)) return false;
     } else {
       desc.format = select({GL_SRGB8_ALPHA8, GL_RGBA8});
+    }
+    char big[PROP_VALUE_MAX]{};
+    if (__system_property_get("debug.venture.size", big) > 0 && std::atoi(big) >= int(width)) {
+      desc.width = std::uint32_t(std::atoi(big));
+      desc.height = desc.width * 9 / 16;
+    }
+    {
+      std::string line = "overlay size " + std::to_string(desc.width) + " format " + std::to_string(desc.format) + " of";
+      for (const auto one : supported) line += " " + std::to_string(one);
+      records::write(line);
     }
     if (!desc.format || XR_FAILED(create_chain(session, &desc, &chain)) ||
         XR_FAILED(images(chain, 0, &count, nullptr)) || !count) return false;
@@ -302,7 +316,8 @@ struct AndroidOverlay::Panel {
       if (XR_FAILED(acquire(chain, &take, &image))) return false;
       acquired = true;
     }
-    const XrSwapchainImageWaitInfo pending{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO, nullptr, 0};
+    // Not 0: PICO's runtime then never finds the image ready.
+    const XrSwapchainImageWaitInfo pending{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO, nullptr, 2'000'000};
     auto result = wait(chain, &pending);
     if (result == XR_TIMEOUT_EXPIRED) return true;
     if (XR_FAILED(result)) return false;

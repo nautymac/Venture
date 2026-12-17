@@ -11,6 +11,9 @@ import android.os.RemoteException;
 import android.os.SystemClock;
 import android.util.Log;
 import java.io.File;
+import java.util.concurrent.Executor;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadFactory;
 import org.json.JSONObject;
 
 /**
@@ -31,6 +34,13 @@ final class PlatformBroker {
     private static final String UNAVAILABLE = "{\"error\":-20003}";
 
     private static final Object lock = new Object();
+    private static final Executor answers = Executors.newSingleThreadExecutor(new ThreadFactory() {
+        @Override public Thread newThread(Runnable work) {
+            Thread thread = new Thread(work, "VentureBroker");
+            thread.setDaemon(true);
+            return thread;
+        }
+    });
     private static Context context;
     private static IBinder binder;
     private static boolean binding;
@@ -119,7 +129,9 @@ final class PlatformBroker {
         Intent intent = new Intent();
         intent.setClassName(VENTURE, SERVICE);
         try {
-            binding = context.bindService(intent, connection, Context.BIND_AUTO_CREATE);
+            // The answer must not wait for the main thread: it may itself be waiting for
+            // the game's thread, which is in call() (a NativeActivity starting up).
+            binding = context.bindService(intent, Context.BIND_AUTO_CREATE, answers, connection);
         } catch (SecurityException e) {
             binding = false;
         }

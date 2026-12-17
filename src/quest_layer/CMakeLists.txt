@@ -23,7 +23,8 @@ set(VENTURE_QUEST_LAYER_EXTENSIONS
   XR_FB_foveation_configuration:1
   XR_META_headset_id:2
   XR_META_spatial_entity_discovery:1
-  XR_KHR_locate_spaces:1)
+  XR_KHR_locate_spaces:1
+  XR_FB_hand_tracking_aim:2)
 set(venture_quest_layer_name XR_APILAYER_VENTURE_quest_compat)
 
 set(venture_quest_layer_code "")
@@ -42,7 +43,8 @@ file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/generated/quest_layer/extensi
   CONTENT "// Generated from VENTURE_QUEST_LAYER_EXTENSIONS (src/quest_layer/CMakeLists.txt).\n${venture_quest_layer_code}")
 
 add_library(venture_quest_layer_core STATIC layer.cpp layer_fix.cpp records.cpp frame_timing.cpp
-  ${PROJECT_SOURCE_DIR}/src/runtime/core/device_identity.cpp)
+  ${PROJECT_SOURCE_DIR}/src/runtime/core/device_identity.cpp
+  ${PROJECT_SOURCE_DIR}/src/runtime/xr/hands.cpp)
 target_include_directories(venture_quest_layer_core PRIVATE ${PROJECT_SOURCE_DIR}/src/runtime)
 target_include_directories(venture_quest_layer_core PUBLIC ${PROJECT_SOURCE_DIR}/src
   PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
@@ -59,7 +61,7 @@ if(ANDROID)
     ${PROJECT_SOURCE_DIR}/src/runtime/xr/stats_panel.cpp)
   target_link_libraries(venture_quest_layer_core PUBLIC log EGL GLESv3 vulkan)
   # Apart: src/runtime has an android/ folder of its own in the way of the NDK's.
-  add_library(venture_quest_surface STATIC surface_relay.cpp)
+  add_library(venture_quest_surface STATIC surface_relay.cpp peek.cpp)
   target_include_directories(venture_quest_surface PRIVATE ${PROJECT_SOURCE_DIR}/src)
   target_link_libraries(venture_quest_surface PUBLIC OpenXR::headers PRIVATE android mediandk vulkan log)
   target_link_libraries(venture_quest_layer_core PUBLIC venture_quest_surface)
