@@ -312,6 +312,18 @@ final class Installer {
     }
 
     /**
+     * Asks for what playing without controllers takes: hand tracking, and eye
+     * tracking with `eyes`. PICO's permissions; a headset without them is not asked.
+     */
+    static void askForHands(boolean eyes) {
+        String[] names = eyes
+                ? new String[] {"com.picovr.permission.HAND_TRACKING", "com.picovr.permission.EYE_TRACKING"}
+                : new String[] {"com.picovr.permission.HAND_TRACKING"};
+        for (String name : names)
+            if (permissionDefined(name)) Permissions.request(name, R.string.hands_reason);
+    }
+
+    /**
      * Starts a game in Venture's game process (GameHost) from the folder the
      * launcher prepared, in place of the one running there.
      */

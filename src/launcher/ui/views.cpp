@@ -6624,6 +6624,7 @@ void App::draw_controller_picker(ControlsEdit& e, float width, const controls::C
     smooth_scroll();
     for (int i = 0; i < int(std::size(kProfiles)); ++i) {
       if (!profile_matches(kProfiles[i], controls_search_)) continue;
+      if (controls::is_hands(kProfiles[i].path) && !shows(Feature::hand_control)) continue;
       ++shown;
       ImGui::PushID(i);
       const ImVec2 row = ImGui::GetCursorScreenPos();
@@ -6689,12 +6690,22 @@ void App::read_controller_report() {
   controls_last_used_ = live ? -1 : controls_reported_;
 }
 
+// The controller a Controls page opens on: the connected one, the hands on a
+// headset played with them, else the last one used, else Touch.
+int App::first_profile() {
+  if (controls_connected_ >= 0 && options_.smoke_view != "controls-hands") return controls_connected_;
+  if (shows(Feature::hand_control) && settings_.hand_control != "off")
+    for (int i = 0; i < int(std::size(kProfiles)); ++i)
+      if (controls::is_hands(kProfiles[i].path)) return i;
+  return controls_last_used_ >= 0 ? controls_last_used_ : 1;
+}
+
 void App::draw_controls() {
   read_controller_report();
   controls_gear_ = false;
   if (!controls_.initialized) {
-    // The page opens on the connected controller, else the last one used, else Touch.
-    int profile = controls_connected_ >= 0 ? controls_connected_ : controls_last_used_ >= 0 ? controls_last_used_ : 1;
+
+    int profile = first_profile();
     for (int i = 0; i < int(std::size(kProfiles)); ++i) {
       const auto v = options_.smoke_view;
       if (((v == "controls" || v == "controls-index-list") && i == 0) ||
@@ -6762,6 +6773,30 @@ void App::draw_controls() {
   if (segmented("controls-kind", kinds, 2, &kind, switch_w, 38)) controls_gear_tab_ = kind == 1;
   // The editor as far below the row as the Library's grid is below its filters.
   ImGui::SetCursorPosY(row_y + s(38 + 20));
+  if (shows(Feature::hand_control)) {
+    // Free hands as the game's controllers; which pinch is which button is in
+    // the editor, as the controller "Eyes and hands".
+    // i18n: Controls page: how a headset's hand tracking plays a game: not at all, pointing with the hand, or with the eyes.
+    const char* ways[]{tr("Off"), tr("Hands"), tr("Eyes and hands")};
+    int way = settings_.hand_control == "off" ? 0 : settings_.hand_control == "hands" ? 1 : 2;
+    const float from = ImGui::GetCursorPosX();
+    ImGui::BeginChild("##hand-control", {w, s(62)}, 0, ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar);
+    // i18n: Controls page row: play with the headset's eye and hand tracking instead of controllers.
+    setting_row(tr("Play without controllers"), "", s(420), s(38), [&] {
+      if (segmented("hand-control", ways, 3, &way, s(420), 38)) {
+        settings_.hand_control = way == 0 ? "off" : way == 1 ? "hands" : "eyes";
+        if (way) {
+          for (int i = 0; i < int(std::size(kProfiles)); ++i)
+            if (controls::is_hands(kProfiles[i].path) && i != controls_.profile)
+              open_controls(controls_, i, settings_.controls);
+        }
+        action([&] { settings_.save(data_); });
+      }
+    });
+    ImGui::EndChild();
+    ImGui::SetCursorPosX(from);
+    gap(8);
+  }
   controls_gear_ = controls_gear_tab_;
   if (controls_gear_) {
     // The Gear VR controls follow the Quest ones until changed here.
@@ -6799,7 +6834,7 @@ bool App::gear_vr_game(const meta::Game& g) {
 void App::draw_game_controls(const meta::Game& g, float w) {
   read_controller_report();
   if (!controls_.initialized) {
-    const int profile = controls_connected_ >= 0 ? controls_connected_ : controls_last_used_ >= 0 ? controls_last_used_ : 1;
+    const int profile = first_profile();
     int shown = options_.smoke_view.starts_with("game-controls") ? 0 : profile;
     if (options_.smoke_view.starts_with("game-controls-multi")) shown = profile_index("/interaction_profiles/valve/frame_controller_valve");
     if (options_.smoke_view.starts_with("game-controls-gear-touch")) shown = profile_index("/interaction_profiles/meta/touch_controller_plus");

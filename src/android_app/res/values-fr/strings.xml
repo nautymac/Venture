@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="hands_reason">Venture fait jouer avec vos mains et pointe là où vous regardez. Il faut pour cela le suivi des mains et des yeux.</string>
     <string name="storage_reason">Venture place les fichiers d\'extension de chaque jeu dans Android/obb, où le jeu les lit. Sur cette version d\'Android, il faut pour cela l\'accès au stockage.</string>
 </resources>

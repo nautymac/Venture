@@ -53,7 +53,8 @@ TEST_CASE("Controls defaults use real, free inputs of each controller") {
       }
     // The menu: the left input it names (if any) and both stick clicks, always.
     CHECK(r.menu.automatic);
-    CHECK(r.menu.sources == std::vector<Inputs>{{std::string(hand_root(0)) + std::string(p.defaults[0][size_t(Quest::stick_click)])},
+    if (!is_hands(p.path))  // pinches have no stick click
+      CHECK(r.menu.sources == std::vector<Inputs>{{std::string(hand_root(0)) + std::string(p.defaults[0][size_t(Quest::stick_click)])},
                                                 {std::string(hand_root(1)) + std::string(p.defaults[1][size_t(Quest::stick_click)])}});
     CHECK(r.menu.hold_ns == 0);  // pressed together, no hold
     if (p.menu_path.empty()) {
@@ -67,7 +68,8 @@ TEST_CASE("Controls defaults use real, free inputs of each controller") {
       CHECK_FALSE(input->reserved);
     }
     // No two Quest inputs share a host input, except the menu's stick clicks.
-    CHECK(conflicts(r, MenuMode::automatic) ==
+    if (!is_hands(p.path))
+      CHECK(conflicts(r, MenuMode::automatic) ==
           std::vector<Conflict>{{0, Quest::menu, Quest::stick_click}, {1, Quest::menu, Quest::stick_click}});
     // Every translated path is one of the controller's inputs (or a pose, haptics or a sensor it has).
     for (const bool dpad : {true, false})

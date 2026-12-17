@@ -214,6 +214,10 @@ struct Settings {
   controls::Config gear_controls;
   std::map<std::string, controls::Config> game_gear_controls;
   const controls::Config& gear_controls_for(std::string_view app_id) const;
+  // Free hands as the game's controllers, on a headset that tracks them
+  // (quest_layer/hand_input.h): "eyes" (they point where the player looks),
+  // "hands" (where the hand points) or "off"; empty is automatic.
+  std::string hand_control;
   // The headset and controllers games are told they run on (the Controls page,
   // and a game's own over it): a DeviceIdentity name ("quest2") and a Touch
   // controller ("touch", "touch_pro", "touch_plus"); empty is automatic. Where

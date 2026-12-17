@@ -950,6 +950,8 @@ Settings Settings::load(const fs::path &data) {
     if (const auto& games = field(controls, "games"); games.is_object())
       for (const auto& [id, config] : games.items())
         if (config.is_object() && id.size() <= 64) s.game_controls[id] = controls::decode(config.dump());
+    if (const auto hands = str(controls, "hands"); hands == "eyes" || hands == "hands" || hands == "off")
+      s.hand_control = hands;
     if (const auto& gear = field(controls, "gearVr"); gear.is_object()) s.gear_controls = controls::decode(gear.dump());
     if (const auto& games = field(controls, "gearVrGames"); games.is_object())
       for (const auto& [id, config] : games.items())
@@ -1084,6 +1086,7 @@ void Settings::save(const fs::path &data) const {
     Json games = Json::object();
     for (const auto& [id, config] : game_controls) games[id] = Json::parse(controls::encode(config));
     j["controls"] = Json{{"global", Json::parse(controls::encode(controls))}, {"games", std::move(games)}};
+    if (!hand_control.empty()) j["controls"]["hands"] = hand_control;
     if (!gear_controls.empty()) j["controls"]["gearVr"] = Json::parse(controls::encode(gear_controls));
     Json gear_games = Json::object();
     for (const auto& [id, config] : game_gear_controls) gear_games[id] = Json::parse(controls::encode(config));

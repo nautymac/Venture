@@ -57,6 +57,7 @@ bool shown(Feature feature, const HostFeatures& host) {
     case Feature::import_folder:
       return host.folder_dialog;
     case Feature::android_identity:
+    case Feature::hand_control:
       return !host.runtime;
     default:
       return true;

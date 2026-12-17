@@ -392,6 +392,7 @@ private:
   void read_controller_report();
   const art::Image* controller_image(const controls::Profile& profile, int hand);
   std::string controls_search_;
+  int first_profile();
   int controls_connected_ = -1, controls_last_used_ = -1;  // kProfiles index the runtime reports now / reported last
   int controls_reported_ = -1;
   std::int64_t controls_reported_at_ = 0;  // unix seconds of that report
