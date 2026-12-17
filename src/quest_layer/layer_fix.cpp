@@ -2,6 +2,7 @@
 #include "quest_layer/layer_fix.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <format>
 
@@ -36,6 +37,17 @@ std::string describe(const XrCompositionLayerBaseHeader& layer) {
     const auto& quad = reinterpret_cast<const XrCompositionLayerQuad&>(layer);
     text += std::format(" eye {} size {:.2f}x{:.2f}", int(quad.eyeVisibility), quad.size.width, quad.size.height);
   }
+  if (layer.type == XR_TYPE_COMPOSITION_LAYER_PROJECTION) {
+    const auto& eyes = reinterpret_cast<const XrCompositionLayerProjection&>(layer);
+    for (std::uint32_t i = 0; eyes.views && i < eyes.viewCount; ++i) {
+      const auto& eye = eyes.views[i];
+      const auto& rect = eye.subImage.imageRect;
+      text += std::format(" eye {} picture {}x{}+{}+{} of {} covers {:.3f} {:.3f} {:.3f} {:.3f} from {:.4f} {:.4f} {:.4f}", i,
+                          rect.extent.width, rect.extent.height, rect.offset.x, rect.offset.y, eye.subImage.imageArrayIndex,
+                          std::tan(eye.fov.angleLeft), std::tan(eye.fov.angleRight), std::tan(eye.fov.angleUp),
+                          std::tan(eye.fov.angleDown), eye.pose.position.x, eye.pose.position.y, eye.pose.position.z);
+    }
+  }
   int depth = 0;
   for (auto* next = static_cast<const XrBaseInStructure*>(layer.next); next && depth < 8; next = next->next, ++depth)
     text += std::format(" +{}", int(next->type));
@@ -55,7 +67,7 @@ void LayerFix::record(const XrFrameEndInfo& info) {
   records::write(line);
 }
 
-void LayerFix::picture(const XrSwapchainSubImage& image) {
+void LayerFix::picture(const XrSwapchainSubImage& image, const XrFovf* fov) {
   XrExtent2Di size;
   {
     std::lock_guard lock(mutex_);
@@ -72,6 +84,18 @@ void LayerFix::picture(const XrSwapchainSubImage& image) {
   VENTURE_QUEST_RECORD_ONCE(std::format("layers: a picture of {}x{} was said to be {}x{}", size.width, size.height,
                                         image.imageRect.extent.width, image.imageRect.extent.height));
   auto* at = const_cast<XrRect2Di*>(&image.imageRect);
+  if (fov && at->extent.width > 0 && at->extent.height > 0) {
+    // The part beyond the picture was never drawn. Stretching the rest over the
+    // whole view moved each eye's by another amount, as their views differ.
+    const float left = std::tan(fov->angleLeft), right = std::tan(fov->angleRight), up = std::tan(fov->angleUp),
+                down = std::tan(fov->angleDown);
+    const auto across = [&](int x) { return left + (right - left) * float(x - at->offset.x) / float(at->extent.width); };
+    const auto along = [&](int y) { return up + (down - up) * float(y - at->offset.y) / float(at->extent.height); };
+    auto* covers = const_cast<XrFovf*>(fov);
+    fov_changes_.push_back({covers, *covers});
+    *covers = {std::atan(across(rect.offset.x)), std::atan(across(rect.offset.x + rect.extent.width)),
+               std::atan(along(rect.offset.y)), std::atan(along(rect.offset.y + rect.extent.height))};
+  }
   changes_.push_back({at, *at});
   *at = rect;
 }
@@ -84,7 +108,7 @@ void LayerFix::apply(const XrFrameEndInfo* info) {
     if (!layer) continue;
     if (layer->type == XR_TYPE_COMPOSITION_LAYER_PROJECTION) {
       const auto& eyes = reinterpret_cast<const XrCompositionLayerProjection&>(*layer);
-      for (std::uint32_t eye = 0; eyes.views && eye < eyes.viewCount; ++eye) picture(eyes.views[eye].subImage);
+      for (std::uint32_t eye = 0; eyes.views && eye < eyes.viewCount; ++eye) picture(eyes.views[eye].subImage, &eyes.views[eye].fov);
     } else if (const auto* image = picture_of(*layer)) {
       picture(*image);
     }
@@ -94,6 +118,8 @@ void LayerFix::apply(const XrFrameEndInfo* info) {
 void LayerFix::undo() {
   for (auto it = changes_.rbegin(); it != changes_.rend(); ++it) *it->at = it->was;
   changes_.clear();
+  for (auto it = fov_changes_.rbegin(); it != fov_changes_.rend(); ++it) *it->at = it->was;
+  fov_changes_.clear();
 }
 
 void LayerFix::size(XrSwapchain chain, std::uint32_t width, std::uint32_t height) {

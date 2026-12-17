@@ -19,10 +19,8 @@ constexpr XrSpaceLocationFlags kTracked =
 // A hand out of the cameras' sight stays a controller this long, where it was.
 constexpr XrTime kKept = 400'000'000;
 constexpr XrTime kGazeKept = 500'000'000;
-// Where the eyes' ray and the hand's meet: about the distance of a game's panels.
-constexpr float kReach = 2.0f;
-// How much farther what is held moves than the hand, at that distance.
-constexpr float kGain = 2.5f;
+// How much farther what is held moves than the hand, at each metre's distance.
+constexpr float kGain = 1.25f;
 constexpr float kDragTravel = 0.07f;  // metres of the hand for the whole stick
 
 XrVector3f add(XrVector3f a, XrVector3f b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
@@ -46,8 +44,14 @@ XrQuaternionf look(XrVector3f way) {
 }
 // Where a Touch controller is held when it points as `pointing` does: 4 cm
 // behind and 3 cm below, pitched up 60 degrees (runtime/hle/vrapi/input.cpp).
-XrPosef held(const XrPosef& pointing) {
-  return xr::compose(pointing, {{0.5f, 0, 0, 0.8660254f}, {0, -0.03f, 0.04f}});
+// Meta's plugin points a little inward of that (measured with Photon's cursor:
+// the left 2.3 cm and 6.3 degrees, the right 3 cm and 4.5 degrees), which is
+// taken out beforehand.
+XrPosef held(const XrPosef& pointing, bool left) {
+  const float half = (left ? 0.11f : -0.0785f) / 2;
+  const XrQuaternionf turn{0, std::sin(half), 0, std::cos(half)};
+  const auto straight = xr::compose(pointing, {turn, xr::rotate(turn, {left ? -0.023f : 0.03f, 0, 0})});
+  return xr::compose(straight, {{0.5f, 0, 0, 0.8660254f}, {0, -0.03f, 0.04f}});
 }
 XrPosef turned(const controls::Offset& offset, const XrPosef& pose) {
   if (offset.zero()) return pose;
@@ -59,7 +63,28 @@ bool any_of(const auto& list) {
   return std::ranges::any_of(list, [](bool b) { return b; });
 }
 float larger(float a, float b) { return std::abs(b) > std::abs(a) ? b : a; }
+
+// How far the eyes leave what a held button took before it follows them.
+constexpr float kStray = 0.07f;
+// A pinch takes over from a gamepad left alone this long.
+constexpr XrTime kPadKept = 5'000'000'000;
+// Pad.java's bits, the left hand's and the right's.
+constexpr std::uint32_t kPrimary[]{1u << 2, 1u << 0}, kSecondary[]{1u << 3, 1u << 1}, kShoulder[]{1u << 4, 1u << 5},
+    kStickClick[]{1u << 6, 1u << 7}, kMenu[]{1u << 8, 0}, kView[]{1u << 9, 0}, kTrigger[]{1u << 14, 1u << 15};
+constexpr std::uint32_t kUp = 1u << 10, kDown = 1u << 11, kLeft = 1u << 12, kRight = 1u << 13;
+
+std::mutex pad_mutex;
+PadState pad_state;
+PadState current_pad() {
+  std::lock_guard lock(pad_mutex);
+  return pad_state;
+}
 }  // namespace
+
+void set_pad(const PadState& state) {
+  std::lock_guard lock(pad_mutex);
+  pad_state = state;
+}
 
 XrPosef point_from_shoulder(const XrPosef& head, const XrVector3f& hand, bool left) {
   // The head's turn about the vertical, the shoulders below and behind it.
@@ -79,11 +104,12 @@ XrPath HandInput::path(const char* text) {
   return string_to_path_ && XR_SUCCEEDED(string_to_path_(instance_, text, &out)) ? out : XR_NULL_PATH;
 }
 
-HandInput::HandInput(XrInstance instance, PFN_xrGetInstanceProcAddr next, const controls::Resolved& controls, bool eyes,
-                     bool data_source, bool stand_in)
+HandInput::HandInput(XrInstance instance, PFN_xrGetInstanceProcAddr next, const controls::Resolved& controls,
+                     const controls::Resolved& pad_controls, bool eyes, bool data_source, bool stand_in)
     : instance_(instance),
       next_(next),
       controls_(controls),
+      pad_controls_(pad_controls),
       eyes_(eyes),
       data_source_(data_source),
       stand_in_(stand_in) {
@@ -130,8 +156,13 @@ HandInput::HandInput(XrInstance instance, PFN_xrGetInstanceProcAddr next, const 
   }
 }
 
+bool HandInput::eye_binding(XrPath profile, XrActionSuggestedBinding& out) {
+  if (!eye_action_ || profile != path("/interaction_profiles/ext/eye_gaze_interaction")) return false;
+  out = {eye_action_, path("/user/eyes_ext/input/gaze_ext/pose")};
+  return true;
+}
+
 void HandInput::suggested(const XrInteractionProfileSuggestedBinding& info) {
-  if (!stand_in_) return;
   auto text = [&](XrPath id) -> std::string {
     char buffer[XR_MAX_PATH_LENGTH];
     std::uint32_t size = 0;
@@ -144,7 +175,16 @@ void HandInput::suggested(const XrInteractionProfileSuggestedBinding& info) {
   static constexpr std::array<std::string_view, parts> kParts{
       "/input/index_pinch/click",  "/input/middle_pinch/click", "/input/ring_pinch/click",
       "/input/little_pinch/click", "/input/palm_index/click",   "/input/palm_middle/click"};
+  static constexpr std::array<std::string_view, 2> kPrimaryPaths{"/input/x/click", "/input/a/click"},
+      kSecondaryPaths{"/input/y/click", "/input/b/click"};
+  static constexpr std::array<std::string_view, pad_parts> kPadPaths{
+      "", "", "/input/menu/click", "/input/view/click", "/input/thumbstick/click", "/input/trigger/value",
+      "/input/shoulder/click"};
   const auto& profile = *controls::find_profile(controls::kHandsProfilePath);
+  const auto& pad_profile = *controls::find_profile(controls::kPadProfilePath);
+  const auto add = [](std::vector<Source>& list, const Source& source) {
+    if (std::ranges::find(list, source) == list.end()) list.push_back(source);
+  };
   std::lock_guard lock(mutex_);
   if (touch_ == XR_NULL_PATH || name == controls::kTouchProfilePath) touch_ = info.interactionProfile;
   for (std::uint32_t i = 0; i < info.countSuggestedBindings; ++i) {
@@ -169,9 +209,22 @@ void HandInput::suggested(const XrInteractionProfileSuggestedBinding& info) {
       else if (part == "/input/ring_drag/y") source.kind = Source::Kind::drag_y;
       else if (const auto at = std::ranges::find(kParts, part); at != kParts.end()) source.part = int(at - kParts.begin());
       else continue;
-      auto& list = action.sources[side];
-      if (std::ranges::none_of(list, [&](const Source& s) { return s.kind == source.kind && s.part == source.part; }))
-        list.push_back(source);
+      add(action.sources[side], source);
+    }
+    for (const auto& host : controls::host_bindings(guest, pad_profile, pad_controls_, false)) {
+      // A row may name an input of the other hand's side of the pad.
+      const int from = host.starts_with(controls::hand_root(1)) ? 1 : 0;
+      const auto part = std::string_view(host).substr(controls::hand_root(from).size());
+      Source source{Source::Kind::pad, 0, from};
+      if (part == "/input/thumbstick") source.kind = Source::Kind::stick;
+      else if (part == "/input/thumbstick/x") source.kind = Source::Kind::stick_x;
+      else if (part == "/input/thumbstick/y") source.kind = Source::Kind::stick_y;
+      else if (part == kPrimaryPaths[from]) source.part = pad_primary;
+      else if (part == kSecondaryPaths[from]) source.part = pad_secondary;
+      else if (part == "/input/trigger") source.part = pad_trigger;
+      else if (const auto at = std::ranges::find(kPadPaths, part); at != kPadPaths.end()) source.part = int(at - kPadPaths.begin());
+      else continue;
+      add(action.sources[side], source);
     }
   }
 }
@@ -283,6 +336,42 @@ bool HandInput::place(XrSpace space, XrTime time, XrPosef& out) {
   return true;
 }
 
+void HandInput::frame(const XrFrameEndInfo& info) {
+  std::lock_guard lock(mutex_);
+  panels_.clear();
+  for (std::uint32_t i = 0; info.layers && i < info.layerCount && panels_.size() < 8; ++i) {
+    if (!info.layers[i] || info.layers[i]->type != XR_TYPE_COMPOSITION_LAYER_QUAD) continue;
+    const auto& quad = *reinterpret_cast<const XrCompositionLayerQuad*>(info.layers[i]);
+    XrPosef space;
+    // The right eye's picture is where the left eye's is; a cursor is no panel.
+    if (quad.eyeVisibility == XR_EYE_VISIBILITY_RIGHT || quad.size.width < 0.15f || quad.size.height < 0.1f ||
+        !place(quad.space, info.displayTime, space))
+      continue;
+    panels_.push_back({xr::compose(space, quad.pose), quad.size});
+  }
+}
+
+XrVector3f HandInput::target_of(const XrPosef& from) {
+  const auto way = ahead(from);
+  float nearest = 0;
+  for (const auto& panel : panels_) {
+    const auto& q = panel.pose.orientation;
+    const auto out = xr::rotate(q, {0, 0, 1});
+    const float slope = dot(way, out);
+    if (std::abs(slope) < 0.1f) continue;
+    const float distance = dot(sub(panel.pose.position, from.position), out) / slope;
+    if (distance < 0.2f || distance > 20 || (nearest > 0 && distance >= nearest)) continue;
+    const auto at = sub(add(from.position, scale(way, distance)), panel.pose.position);
+    // A little beyond the edge too: the next look may be back on it.
+    if (std::abs(dot(at, xr::rotate(q, {1, 0, 0}))) > panel.size.width * 0.6f ||
+        std::abs(dot(at, xr::rotate(q, {0, 1, 0}))) > panel.size.height * 0.6f)
+      continue;
+    nearest = distance;
+  }
+  if (nearest > 0) reach_ = nearest;
+  return add(from.position, scale(way, reach_));
+}
+
 void HandInput::sample(XrTime time) {
   XrPosef head{{0, 0, 0, 1}, {}}, eye{{0, 0, 0, 1}, {}};
   const bool seen = place(head_, time, head);
@@ -301,6 +390,29 @@ void HandInput::sample(XrTime time) {
   // From between the eyes, so that it meets what is looked at however far it is.
   const XrPosef gaze{look(gaze_), head.position};
   for (int side = 0; side < 2; ++side) sample_hand(hands_[side], side, time, head, seen, gaze_known_ ? &gaze : nullptr);
+
+  const auto pad = current_pad();
+  const auto away = [](const XrVector2f& stick) { return std::hypot(stick.x, stick.y) > 0.3f; };
+  const bool used = pad.connected && (pad.keys || away(pad.sticks[0]) || away(pad.sticks[1]) || pad.triggers[0] > 0.3f ||
+                                      pad.triggers[1] > 0.3f);
+  if (used) pad_used_ = time;
+  bool padded = padded_.load(std::memory_order_relaxed);
+  if (used && seen && !padded) {
+    padded = true;
+    static int written = 0;
+    if (written++ < 6) records::write(std::string("hands: a gamepad is the controllers, ") + (gaze_known_ ? "the eyes point" : "the head points"));
+  }
+  // A hand raised to pinch, not one at the pad in the lap.
+  const bool raised = std::ranges::any_of(hands_, [&](const Hand& hand) {
+    return hand.active && hand.seen == time && hand.finger >= 0 && hand.at.y > head.position.y - 0.45f;
+  });
+  if (padded && (!pad.connected || (raised && time - pad_used_ > kPadKept))) {
+    padded = false;
+    for (auto& hand : hands_) hand.now = {}, hand.holding = hand.pad_holding = hand.latched = false;
+  }
+  padded_.store(padded, std::memory_order_relaxed);
+  if (padded && seen)
+    for (int side = 0; side < 2; ++side) sample_pad(hands_[side], side, time, pad, head, gaze_known_ ? &gaze : nullptr);
   last_ = time;
 }
 
@@ -315,7 +427,7 @@ void HandInput::sample_hand(Hand& hand, int side, XrTime time, const XrPosef& he
       joints.isActive)
     xr::hand_aim(joints, hand.pinching, state);
   if (!(state.status & XR_HAND_TRACKING_AIM_VALID_BIT_FB)) {
-    if (hand.active && time - hand.seen > kKept) {
+    if (hand.active && time - hand.seen > kKept && !padded_.load(std::memory_order_relaxed)) {
       hand.active = hand.holding = false;
       hand.pinching = {};
       hand.finger = -1;
@@ -367,7 +479,6 @@ void HandInput::sample_hand(Hand& hand, int side, XrTime time, const XrPosef& he
   // What is looked at as the fingers start to close is what the pinch takes: the
   // eyes move on before the fingers meet. The hand then moves it.
   const bool holding = any || (hand.open && closing > 0.5f);
-  const auto target_of = [](const XrPosef& from) { return add(from.position, scale(ahead(from), kReach)); };
   if (holding && !hand.holding) {
     hand.began = at;
     if (gaze) hand.target = target_of(*gaze);
@@ -376,15 +487,15 @@ void HandInput::sample_hand(Hand& hand, int side, XrTime time, const XrPosef& he
   // Also as it lets go: what was dragged is dropped where the hand took it.
   const bool held_yet = holding || any_of(hand.now.pressed);
   XrPosef pointing = point_from_shoulder(head, at, side == 0);
-  hand.aim = pointing;
   if (gaze) {
-    const auto target = held_yet ? add(hand.target, scale(sub(at, hand.began), kGain)) : target_of(*gaze);
-    hand.aim = {look(sub(target, head.position)), head.position};
+    const auto target = held_yet ? add(hand.target, scale(sub(at, hand.began), kGain * reach_)) : target_of(*gaze);
     pointing = {look(sub(target, at)), at};
   }
   hand.pointing = pointing;
-  hand.aim = turned(controls_.offsets[side], hand.aim);
-  hand.grip = turned(controls_.offsets[side], held(pointing));
+  // The aim stays with the grip, as a controller's: games work out one from the
+  // other, and Photon's ray turned twice as far with the aim at the eyes.
+  hand.aim = turned(controls_.offsets[side], pointing);
+  hand.grip = turned(controls_.offsets[side], held(pointing, side == 0));
 
   Frame now;
   now.pressed[index] = hand.finger == 0 && !hand.palm;
@@ -416,28 +527,97 @@ void HandInput::sample_hand(Hand& hand, int side, XrTime time, const XrPosef& he
   hand.now = now;
 }
 
+void HandInput::sample_pad(Hand& hand, int side, XrTime time, const PadState& pad, const XrPosef& head,
+                           const XrPosef* gaze) {
+  Frame now;
+  const auto key = [&](std::uint32_t bit) { return pad.keys & bit ? 1.f : 0.f; };
+  now.pad[pad_primary] = key(kPrimary[side]);
+  now.pad[pad_secondary] = key(kSecondary[side]);
+  now.pad[pad_menu] = key(kMenu[side]);
+  now.pad[pad_view] = key(kView[side]);
+  now.pad[pad_stick_click] = key(kStickClick[side]);
+  now.pad[pad_trigger] = std::max(std::clamp(pad.triggers[std::size_t(side)], 0.f, 1.f), key(kTrigger[side]));
+  now.pad[pad_shoulder] = key(kShoulder[side]);
+  now.stick = pad.sticks[std::size_t(side)];
+  if (std::hypot(now.stick.x, now.stick.y) < 0.15f) now.stick = {};
+  // The directional pad is the left stick: a Touch controller has none.
+  if (side == 0 && (pad.keys & (kUp | kDown | kLeft | kRight)))
+    now.stick = {key(kRight) - key(kLeft), key(kUp) - key(kDown)};
+
+  // At the hand where the cameras see it, in front of the chest where not.
+  const float yaw = yaw_of(head);
+  const XrQuaternionf turn{0, std::sin(yaw / 2), 0, std::cos(yaw / 2)};
+  const auto rest = add(head.position, xr::rotate(turn, {side ? 0.14f : -0.14f, -0.28f, -0.34f}));
+  // One pad in both hands lies in the lap, out of the way of what it points at.
+  if (!hand.active || !pad.apart) hand.at = rest, hand.speed = {};
+  else if (hand.seen != time) hand.at = add(hand.at, scale(sub(rest, hand.at), 0.1f)), hand.speed = {};
+  hand.active = true;
+
+  // What was looked at as a button went down stays its target until it is let
+  // go, or until the eyes clearly move on: a slider follows them.
+  const XrPosef& from = gaze ? *gaze : head;
+  const auto looked = target_of(from);
+  const bool holding = now.pad[pad_trigger] > 0.2f || now.pad[pad_shoulder] > 0 || now.pad[pad_primary] > 0;
+  if (holding && !hand.pad_holding) hand.pad_target = looked, hand.latched = true;
+  if (!holding && !hand.pad_holding) hand.latched = false;
+  if (hand.latched && std::acos(std::clamp(dot(ahead(from), unit(sub(hand.pad_target, from.position))), -1.f, 1.f)) > kStray)
+    hand.latched = false;
+  hand.pad_holding = holding;
+  const auto target = hand.latched ? hand.pad_target : looked;
+  hand.pointing = {look(sub(target, hand.at)), hand.at};
+  hand.aim = turned(pad_controls_.offsets[std::size_t(side)], hand.pointing);
+  hand.grip = turned(pad_controls_.offsets[std::size_t(side)], held(hand.pointing, side == 0));
+
+  if (now.pad != hand.before.pad) {
+    static int written = 0;
+    if (written++ < 24) {
+      static constexpr const char* names[pad_parts]{"primary", "secondary", "menu", "view", "stick click", "trigger", "bumper"};
+      std::string line = std::string("hands: pad ") + (side ? "right" : "left");
+      bool any = false;
+      for (int i = 0; i < pad_parts; ++i)
+        if (now.pad[std::size_t(i)] > 0.5f) line += std::string(" ") + names[i], any = true;
+      const auto way = ahead(hand.aim);
+      char where[96];
+      std::snprintf(where, sizeof where, ", %s toward %.2f %.2f %.2f", gaze ? "eyes" : "head", way.x, way.y, way.z);
+      records::write(line + (any ? "" : " lets go") + where);
+    }
+  }
+  hand.now = now;
+}
+
 std::vector<int> HandInput::sides(const XrActionStateGetInfo& info) {
   std::vector<int> out;
   for (int side = 0; side < 2; ++side)
-    if (stand_in_ && hands_[side].active && (info.subactionPath == XR_NULL_PATH || info.subactionPath == hands_[side].user))
+    if (stands_in() && hands_[side].active && (info.subactionPath == XR_NULL_PATH || info.subactionPath == hands_[side].user))
       out.push_back(side);
   return out;
 }
-float HandInput::read(const Frame& frame, const std::vector<Source>& sources) {
+float HandInput::read(const std::array<const Frame*, 2>& frames, int side, const std::vector<Source>& sources) {
+  const Frame& frame = *frames[std::size_t(side)];
   float value = 0;
   for (const auto& source : sources)
     switch (source.kind) {
       case Source::Kind::button: value = larger(value, float(frame.pressed[source.part])); break;
       case Source::Kind::drag_x: value = larger(value, frame.drag.x); break;
       case Source::Kind::drag_y: value = larger(value, frame.drag.y); break;
+      case Source::Kind::pad: value = larger(value, frames[std::size_t(source.from)]->pad[std::size_t(source.part)]); break;
+      case Source::Kind::stick_x: value = larger(value, frames[std::size_t(source.from)]->stick.x); break;
+      case Source::Kind::stick_y: value = larger(value, frames[std::size_t(source.from)]->stick.y); break;
+      case Source::Kind::stick:
       case Source::Kind::drag: break;
     }
   return value;
 }
-XrVector2f HandInput::read_drag(const Frame& frame, const std::vector<Source>& sources) {
-  for (const auto& source : sources)
-    if (source.kind == Source::Kind::drag) return frame.drag;
-  return {};
+XrVector2f HandInput::read_stick(const std::array<const Frame*, 2>& frames, int side, const std::vector<Source>& sources) {
+  XrVector2f out{};
+  const auto take = [&](const XrVector2f& stick) {
+    if (std::hypot(stick.x, stick.y) > std::hypot(out.x, out.y)) out = stick;
+  };
+  for (const auto& source : sources) {
+    if (source.kind == Source::Kind::drag) take(frames[std::size_t(side)]->drag);
+    if (source.kind == Source::Kind::stick) take(frames[std::size_t(source.from)]->stick);
+  }
+  return out;
 }
 
 bool HandInput::boolean(const XrActionStateGetInfo& info, XrActionStateBoolean& state) {
@@ -446,9 +626,10 @@ bool HandInput::boolean(const XrActionStateGetInfo& info, XrActionStateBoolean& 
   const auto of = sides(info);
   if (action == actions_.end() || of.empty()) return false;
   bool now = false, before = false;
+  const std::array<const Frame*, 2> nows{&hands_[0].now, &hands_[1].now}, befores{&hands_[0].before, &hands_[1].before};
   for (const int side : of) {
-    now |= std::abs(read(hands_[side].now, action->second.sources[side])) > 0.5f;
-    before |= std::abs(read(hands_[side].before, action->second.sources[side])) > 0.5f;
+    now |= std::abs(read(nows, side, action->second.sources[side])) > 0.5f;
+    before |= std::abs(read(befores, side, action->second.sources[side])) > 0.5f;
   }
   state.isActive = XR_TRUE;
   state.currentState = now;
@@ -462,9 +643,10 @@ bool HandInput::number(const XrActionStateGetInfo& info, XrActionStateFloat& sta
   const auto of = sides(info);
   if (action == actions_.end() || of.empty()) return false;
   float now = 0, before = 0;
+  const std::array<const Frame*, 2> nows{&hands_[0].now, &hands_[1].now}, befores{&hands_[0].before, &hands_[1].before};
   for (const int side : of) {
-    now = larger(now, read(hands_[side].now, action->second.sources[side]));
-    before = larger(before, read(hands_[side].before, action->second.sources[side]));
+    now = larger(now, read(nows, side, action->second.sources[side]));
+    before = larger(before, read(befores, side, action->second.sources[side]));
   }
   state.isActive = XR_TRUE;
   state.currentState = now;
@@ -479,9 +661,10 @@ bool HandInput::vector(const XrActionStateGetInfo& info, XrActionStateVector2f& 
   if (action == actions_.end() || of.empty()) return false;
   const auto farther = [](XrVector2f a, XrVector2f b) { return std::hypot(b.x, b.y) > std::hypot(a.x, a.y) ? b : a; };
   XrVector2f now{}, before{};
+  const std::array<const Frame*, 2> nows{&hands_[0].now, &hands_[1].now}, befores{&hands_[0].before, &hands_[1].before};
   for (const int side : of) {
-    now = farther(now, read_drag(hands_[side].now, action->second.sources[side]));
-    before = farther(before, read_drag(hands_[side].before, action->second.sources[side]));
+    now = farther(now, read_stick(nows, side, action->second.sources[side]));
+    before = farther(before, read_stick(befores, side, action->second.sources[side]));
   }
   state.isActive = XR_TRUE;
   state.currentState = now;
@@ -504,7 +687,7 @@ bool HandInput::pose(const XrActionStateGetInfo& info, XrActionStatePose& state)
 bool HandInput::locate(XrSpace space, XrSpace base, XrTime time, XrSpaceLocation& out) {
   std::lock_guard lock(mutex_);
   const auto found = spaces_.find(space);
-  if (!stand_in_ || found == spaces_.end() || !local_ || !locate_) return false;
+  if (!stands_in() || found == spaces_.end() || !local_ || !locate_) return false;
   const auto action = actions_.find(found->second.action);
   if (action == actions_.end()) return false;
   for (int side = 0; side < 2; ++side) {
@@ -535,7 +718,7 @@ bool HandInput::locate(XrSpace space, XrSpace base, XrTime time, XrSpaceLocation
 bool HandInput::profile(XrPath user, XrInteractionProfileState& state) {
   std::lock_guard lock(mutex_);
   for (const auto& hand : hands_)
-    if (stand_in_ && hand.user == user && hand.active && touch_ != XR_NULL_PATH) {
+    if (stands_in() && hand.user == user && hand.active && touch_ != XR_NULL_PATH) {
       state.interactionProfile = touch_;
       return true;
     }
@@ -544,8 +727,11 @@ bool HandInput::profile(XrPath user, XrInteractionProfileState& state) {
 bool HandInput::profile_changed() {
   std::lock_guard lock(mutex_);
   bool changed = false;
-  for (auto& hand : hands_) changed |= std::exchange(hand.reported, hand.active) != hand.active;
-  return changed && session_ && stand_in_;
+  for (auto& hand : hands_) {
+    const bool controller = hand.active && stands_in();
+    changed |= std::exchange(hand.reported, controller) != controller;
+  }
+  return changed && session_;
 }
 bool HandInput::aim(bool left, XrSpace base, XrTime time, XrPosef& out, bool& menu) {
   std::lock_guard lock(mutex_);

@@ -6624,7 +6624,7 @@ void App::draw_controller_picker(ControlsEdit& e, float width, const controls::C
     smooth_scroll();
     for (int i = 0; i < int(std::size(kProfiles)); ++i) {
       if (!profile_matches(kProfiles[i], controls_search_)) continue;
-      if (controls::is_hands(kProfiles[i].path) && !shows(Feature::hand_control)) continue;
+      if (controls::is_layer_only(kProfiles[i].path) && !shows(Feature::hand_control)) continue;
       ++shown;
       ImGui::PushID(i);
       const ImVec2 row = ImGui::GetCursorScreenPos();

@@ -177,7 +177,7 @@ std::vector<std::string> touch_targets() {
   std::vector<std::string> targets{"/interaction_profiles/oculus/touch_controller"};
   const auto& extensions = host_xr().enabled_extensions;
   for (const auto& p : controls::kProfiles)
-    if (!controls::is_hands(p.path) && (p.extension.empty() || extensions.contains(std::string(p.extension))) && p.path != targets.front())
+    if (!controls::is_layer_only(p.path) && (p.extension.empty() || extensions.contains(std::string(p.extension))) && p.path != targets.front())
       targets.emplace_back(p.path);
   // The simple controller last: a runtime picks it only when nothing else fits.
   targets.emplace_back("/interaction_profiles/khr/simple_controller");
