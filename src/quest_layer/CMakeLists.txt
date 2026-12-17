@@ -60,7 +60,7 @@ if(ANDROID)
   target_sources(venture_quest_layer_core PRIVATE android_overlay.cpp
     ${PROJECT_SOURCE_DIR}/src/runtime/xr/stats_panel.cpp)
   target_link_libraries(venture_quest_layer_core PUBLIC log EGL GLESv3 vulkan)
-  add_library(venture_quest_surface STATIC surface_turn.cpp)
+  add_library(venture_quest_surface STATIC surface_turn.cpp game_repairs.cpp)
   target_include_directories(venture_quest_surface PRIVATE ${PROJECT_SOURCE_DIR}/src)
   target_link_libraries(venture_quest_surface PRIVATE android nativewindow)
   target_link_libraries(venture_quest_layer_core PUBLIC venture_quest_surface)
