@@ -35,6 +35,16 @@ public:
     kVideoLast = 8192,      // the video over everything
     kVideoPlain = 16384,    // the video without flags and without a chain
     kVideoBoth = 32768,     // the left eye's video for both eyes
+    kQuadsBoth = 1 << 16,   // every one-eye quad for both eyes
+    kNoChromatic = 1 << 17, // no quad with chromatic aberration correction
+    kPanelLeft = 1 << 18,   // quads for both eyes only for the left
+    kPanelChromatic = 1 << 19,  // quads for both eyes with the correction
+    kPanelFirst = 1 << 20,  // quads for both eyes under everything
+    kPanelPicture = 1 << 21,  // the panel's picture in the one-eye quads
+    kPanelPlace = 1 << 22,    // the panel where the first one-eye quad is
+    kOthersPlace = 1 << 23,   // the one-eye quads in view space, in front
+    kPanelChain = 1 << 24,    // only the panel's swapchain in the one-eye quads
+    kOthersPicture = 1 << 25, // the first one-eye quad's picture in the panel
   };
   explicit LayerFix(std::uint32_t standard) : standard_(standard), changes_(standard) {}
 
@@ -44,6 +54,10 @@ public:
   // left out until it is ready.
   void external(XrSwapchain chain, bool ready);
   void forget(XrSwapchain chain);
+  // How large a swapchain's pictures are: PICO refuses a frame whose picture is
+  // said to be larger, where a Quest shows it.
+  void size(XrSwapchain chain, std::uint32_t width, std::uint32_t height);
+  std::pair<std::uint32_t, std::uint32_t> size_of(XrSwapchain chain, const XrRect2Di& shown);
 
 private:
   void record(const XrFrameEndInfo& info);
@@ -55,6 +69,7 @@ private:
   std::set<std::string> seen_;
   std::mutex mutex_;
   std::map<XrSwapchain, bool> external_;  // ready
+  std::map<XrSwapchain, XrExtent2Di> sizes_;
   XrFrameEndInfo info_{};
   std::vector<const XrCompositionLayerBaseHeader*> layers_;
   struct Link {
@@ -72,5 +87,12 @@ private:
     XrEyeVisibility was;
   };
   std::vector<Eye> eyes_;
+  struct Rect {
+    XrRect2Di* at;
+    XrRect2Di was;
+  };
+  std::vector<Rect> rects_;
+  std::vector<XrCompositionLayerQuad> made_;
+  void fit(const XrSwapchainSubImage& image);
 };
 }  // namespace venture::quest_layer
