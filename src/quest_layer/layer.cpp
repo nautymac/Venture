@@ -5,9 +5,7 @@
 #include "quest_layer/layer_fix.h"
 #include "quest_layer/records.h"
 #ifdef __ANDROID__
-#include "quest_layer/peek.h"
-#include "quest_layer/surface_relay.h"
-#include <sys/system_properties.h>
+#include "quest_layer/surface_turn.h"
 #endif
 #ifdef __ANDROID__
 #include "quest_layer/android_overlay.h"
@@ -40,6 +38,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -77,10 +76,19 @@ struct Instance {
   std::unique_ptr<AndroidOverlay> stats;
 #endif
   std::unique_ptr<LayerFix> layer_fix;  // PICO's compositor only
+  std::atomic<bool> vulkan{false};  // the session's graphics
 #ifdef __ANDROID__
-  std::vector<std::byte> vulkan;  // the session's, for relays
-  std::mutex relay_mutex;
-  std::map<XrSwapchain, std::unique_ptr<SurfaceRelay>> relays;
+  // PICO shows the pictures of an Android Surface upside down to a Vulkan game:
+  // the windows behind them, to have each picture arrive turned.
+  std::mutex window_mutex;
+  std::map<XrSwapchain, ANativeWindow*> windows;
+  void forget_window(XrSwapchain chain) {
+    std::lock_guard lock(window_mutex);
+    const auto found = windows.find(chain);
+    if (found == windows.end()) return;
+    release_window(found->second);
+    windows.erase(found);
+  }
 #endif
   std::vector<const controls::Profile*> host_profiles;
   const DeviceIdentity* device = &native_device_identity();
@@ -350,6 +358,10 @@ XRAPI_ATTR XrResult XRAPI_CALL create_session(XrInstance handle, const XrSession
       instance->budget = layer_budget(*instance, info->systemId);
       instance->predicted_time.store(0, std::memory_order_relaxed);
     }
+    bool vulkan = false;
+    for (auto* next = info ? static_cast<const XrBaseInStructure*>(info->next) : nullptr; next; next = next->next)
+      vulkan |= next->type == XR_TYPE_GRAPHICS_BINDING_VULKAN_KHR;
+    instance->vulkan.store(vulkan, std::memory_order_relaxed);
     auto timing = std::make_unique<FrameTiming>(session_count.fetch_add(1, std::memory_order_relaxed) + 1);
     std::unique_ptr<FrameTiming> previous;
     {
@@ -362,7 +374,6 @@ XRAPI_ATTR XrResult XRAPI_CALL create_session(XrInstance handle, const XrSession
       hot_session.store(*session, std::memory_order_release);
     }
 #ifdef __ANDROID__
-    if (instance->layer_fix && info) instance->vulkan = SurfaceRelay::binding(*info);
     if (instance->show_stats && info)
       instance->stats.reset(new (std::nothrow) AndroidOverlay(handle, instance->next, *session, *info));
 #endif
@@ -379,9 +390,9 @@ XRAPI_ATTR XrResult XRAPI_CALL destroy_session(XrSession session) {
 #ifdef __ANDROID__
   if (session == instance->timing_session) instance->stats.reset();
   {
-    std::lock_guard lock(instance->relay_mutex);
-    for (const auto& [chain, relay] : instance->relays) instance->layer_fix->forget(chain);
-    instance->relays.clear();
+    std::lock_guard lock(instance->window_mutex);
+    for (const auto& [chain, window] : instance->windows) release_window(window);
+    instance->windows.clear();
   }
 #endif
   const auto result = instance->destroy_session(session);
@@ -474,31 +485,12 @@ XRAPI_ATTR XrResult XRAPI_CALL end_frame(XrSession session, const XrFrameEndInfo
 #endif
 #ifdef __ANDROID__
   if (instance->layer_fix) {
-    std::lock_guard lock(instance->relay_mutex);
-    for (const auto& [chain, relay] : instance->relays) {
-      relay->update();
-      instance->layer_fix->external(chain, relay->shown());
-    }
+    // Every frame: a producer that connects to the window starts with its own.
+    std::lock_guard lock(instance->window_mutex);
+    for (const auto& [chain, window] : instance->windows) turn_window(window);
   }
 #endif
-#ifdef __ANDROID__
-  if (static std::atomic<unsigned> frames{0}; instance->layer_fix && info && frames.fetch_add(1) % 270 == 269) {
-    char on[PROP_VALUE_MAX]{};
-    if (__system_property_get("debug.venture.peek", on) > 0 && on[0] == '1') {
-      std::set<XrSwapchain> seen;
-      for (std::uint32_t i = 0; i < info->layerCount; ++i) {
-        const auto* layer = info->layers[i];
-        if (!layer || layer->type != XR_TYPE_COMPOSITION_LAYER_QUAD) continue;
-        const auto& image = reinterpret_cast<const XrCompositionLayerQuad*>(layer)->subImage;
-        if (!seen.insert(image.swapchain).second) continue;
-        const auto [width, height] = instance->layer_fix->size_of(image.swapchain, image.imageRect);
-        peek(instance->handle, instance->next, instance->vulkan, image.swapchain, width, height,
-             instance->relays.contains(image.swapchain) ? "relay" : "quad");
-      }
-    }
-  }
-#endif
-  if (instance->layer_fix) info = instance->layer_fix->apply(info);
+  if (instance->layer_fix) instance->layer_fix->apply(info);
   const auto result = instance->end_frame(session, info);
   if (instance->layer_fix) instance->layer_fix->undo();
 #ifdef VENTURE_TEST_XR_FALLBACKS
@@ -907,20 +899,7 @@ XRAPI_ATTR XrResult XRAPI_CALL create_swapchain(XrSession session, const XrSwapc
                               instance->stereo_target_created.load(std::memory_order_relaxed)))
     VENTURE_QUEST_RECORD_ONCE(std::string("shim: supplied storage for an unused stereo attachment"));
   const auto result = create(session, &plain, out);
-  if (XR_SUCCEEDED(result) && out && instance->layer_fix) {
-    instance->layer_fix->size(*out, plain.width, plain.height);
-    static std::atomic<int> written{0};
-    if (written.fetch_add(1, std::memory_order_relaxed) < 24) {
-      std::string line = "swapchain " + std::to_string(plain.width) + "x" + std::to_string(plain.height) + " format " +
-                         std::to_string(plain.format) + " create " + std::to_string(plain.createFlags) + " usage " +
-                         std::to_string(plain.usageFlags) + " samples " + std::to_string(plain.sampleCount) + " faces " +
-                         std::to_string(plain.faceCount) + " layers " + std::to_string(plain.arraySize) + " mips " +
-                         std::to_string(plain.mipCount);
-      for (auto* next = static_cast<const XrBaseInStructure*>(plain.next); next; next = next->next)
-        line += " +" + std::to_string(int(next->type));
-      records::write(line);
-    }
-  }
+  if (XR_SUCCEEDED(result) && out && instance->layer_fix) instance->layer_fix->size(*out, plain.width, plain.height);
   if (XR_SUCCEEDED(result) && info->width && info->height && info->arraySize == 2 && info->faceCount == 1 &&
       (info->usageFlags & XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT))
     instance->stereo_target_created.store(true, std::memory_order_relaxed);
@@ -943,26 +922,16 @@ XRAPI_ATTR XrResult XRAPI_CALL create_swapchain(XrSession session, const XrSwapc
 // state is what the games ask for, so it stays here.
 XRAPI_ATTR XrResult XRAPI_CALL update_pico_swapchain(XrSwapchain swapchain, const XrSwapchainStateBaseHeaderFB* state) {
   if (!state) return XR_ERROR_VALIDATION_FAILURE;
-  Instance* instance = nullptr;
-  bool known = false, relayed = false;
-  {
-    std::lock_guard lock(mutex);
-    instance = newest;
-    known = chains.contains(swapchain);
-  }
-  if (!instance) return XR_ERROR_HANDLE_INVALID;
-  {
-    std::lock_guard lock(instance->relay_mutex);
-    relayed = instance->relays.contains(swapchain);
-  }
-  char forwarded[PROP_VALUE_MAX]{};  // debug.venture.sampler=1: as the game has it, for comparison
-  const bool native = __system_property_get("debug.venture.sampler", forwarded) > 0 && forwarded[0] == '1';
-  if (relayed || (state->type == XR_TYPE_SWAPCHAIN_STATE_SAMPLER_VULKAN_FB && !native)) {
+  if (state->type == XR_TYPE_SWAPCHAIN_STATE_SAMPLER_VULKAN_FB) {
     VENTURE_QUEST_RECORD_ONCE(std::string("shim: sampler state kept from the runtime, which would lose the colours"));
     return XR_SUCCESS;
   }
-  if (known) return update_swapchain(swapchain, state);
-  const auto update = resolve<PFN_xrUpdateSwapchainFB>(instance->next, instance->handle, "xrUpdateSwapchainFB");
+  PFN_xrUpdateSwapchainFB update = nullptr;
+  {
+    std::lock_guard lock(mutex);
+    if (chains.contains(swapchain)) update = &update_swapchain;
+    else if (newest) update = resolve<PFN_xrUpdateSwapchainFB>(newest->next, newest->handle, "xrUpdateSwapchainFB");
+  }
   return update ? update(swapchain, state) : XR_ERROR_FUNCTION_UNSUPPORTED;
 }
 
@@ -970,54 +939,33 @@ XRAPI_ATTR XrResult XRAPI_CALL create_android_surface(XrSession session, const X
                                                       XrSwapchain* out, jobject* surface) {
   auto* instance = find_session(session);
   if (!instance) return XR_ERROR_HANDLE_INVALID;
-  if (!info || !out || !surface) return XR_ERROR_VALIDATION_FAILURE;
-  char native[PROP_VALUE_MAX]{};  // debug.venture.relay=0: the runtime's own, for comparison
-  const bool relayed = __system_property_get("debug.venture.relay", native) <= 0 || native[0] != '0';
-  JNIEnv* env = nullptr;
-  if (relayed && activity_vm &&
-      static_cast<JavaVM*>(activity_vm)->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) == JNI_OK) {
-    std::lock_guard lock(instance->relay_mutex);
-    if (auto relay = SurfaceRelay::create(env, instance->handle, instance->next, session, instance->vulkan, info->width,
-                                          info->height)) {
-      *out = relay->swapchain();
-      *surface = relay->surface();
-      instance->layer_fix->external(*out, false);
-      instance->relays[*out] = std::move(relay);
-      return XR_SUCCESS;
-    }
-  }
   const auto create = resolve<PFN_xrCreateSwapchainAndroidSurfaceKHR>(instance->next, instance->handle,
                                                                      "xrCreateSwapchainAndroidSurfaceKHR");
-  const auto result = create ? create(session, info, out, surface) : XR_ERROR_FUNCTION_UNSUPPORTED;
-  records::write("Android surface swapchain " + std::to_string(info->width) + "x" + std::to_string(info->height) +
-                 " is the runtime's: " + std::to_string(int(result)));
-  if (XR_SUCCEEDED(result)) instance->layer_fix->external(*out, true);
+  if (!create) return XR_ERROR_FUNCTION_UNSUPPORTED;
+  const auto result = create(session, info, out, surface);
+  JNIEnv* env = nullptr;
+  if (XR_SUCCEEDED(result) && out && surface && *surface && activity_vm && instance->vulkan.load(std::memory_order_relaxed) &&
+      static_cast<JavaVM*>(activity_vm)->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) == JNI_OK) {
+    if (auto* window = window_of(env, *surface)) {
+      instance->forget_window(*out);
+      std::lock_guard lock(instance->window_mutex);
+      instance->windows[*out] = window;
+      records::write("shim: turning the pictures of an Android Surface");
+    }
+  }
   return result;
 }
 
-// Destroys a relay with its swapchain; false for any other swapchain.
-bool destroy_relay(XrSwapchain swapchain) {
-  std::vector<Instance*> all;
-  {
-    std::lock_guard lock(mutex);
-    for (const auto& [handle, instance] : instances) all.push_back(instance.get());
-  }
-  for (auto* instance : all) {
-    std::lock_guard lock(instance->relay_mutex);
-    if (instance->relays.erase(swapchain)) {
-      instance->layer_fix->forget(swapchain);
-      return true;
-    }
-    if (instance->layer_fix) instance->layer_fix->forget(swapchain);
-  }
-  return false;
-}
-
-XRAPI_ATTR XrResult XRAPI_CALL destroy_any_swapchain(XrSwapchain swapchain) {
-  if (destroy_relay(swapchain)) return XR_SUCCESS;
+// Forgets a swapchain with its destruction: the runtime may give its handle again.
+XRAPI_ATTR XrResult XRAPI_CALL destroy_pico_swapchain(XrSwapchain swapchain) {
   PFN_xrDestroySwapchain destroy = nullptr;
   {
     std::lock_guard lock(mutex);
+    for (const auto& [handle, instance] : instances)
+      if (instance->layer_fix) {
+        instance->layer_fix->forget(swapchain);
+        instance->forget_window(swapchain);
+      }
     if (chains.contains(swapchain)) destroy = &destroy_swapchain;
     else if (newest) destroy = resolve<PFN_xrDestroySwapchain>(newest->next, newest->handle, "xrDestroySwapchain");
   }
@@ -1456,7 +1404,7 @@ PFN_xrVoidFunction intercept(const Instance& instance, std::string_view name) {
   if (name == "xrCreateSwapchainAndroidSurfaceKHR" && instance.layer_fix) return fn(&create_android_surface);
 #endif
 #ifdef __ANDROID__
-  if (instance.layer_fix && name == "xrDestroySwapchain") return fn(&destroy_any_swapchain);
+  if (instance.layer_fix && name == "xrDestroySwapchain") return fn(&destroy_pico_swapchain);
   if (instance.layer_fix && name == "xrUpdateSwapchainFB" &&
       (instance.emulates("XR_FB_swapchain_update_state") ||
        resolve<PFN_xrUpdateSwapchainFB>(instance.next, instance.handle, "xrUpdateSwapchainFB")))
@@ -1744,7 +1692,7 @@ XRAPI_ATTR XrResult XRAPI_CALL create_api_layer_instance(const XrInstanceCreateI
     if (get_properties && XR_SUCCEEDED(get_properties(*handle, &properties))) {
       line += std::string(" on ") + properties.runtimeName + " " + version_text(properties.runtimeVersion);
       if (std::string_view(properties.runtimeName).starts_with("Pico"))
-        state->layer_fix = std::make_unique<LayerFix>(LayerFix::kNoSettings);
+        state->layer_fix = std::make_unique<LayerFix>();
     }
     if (state->lowered)
       line += std::string("; at OpenXR 1.0, the runtime's version: the layer answers xrLocateSpaces and LOCAL_FLOOR") +
