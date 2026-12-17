@@ -345,6 +345,7 @@ final class Installer {
                     .putExtra(Game.EXTRA_ACTIVITY, activity)
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
             context.startActivity(intent);
+            VentureActivity.stepAside();
             return null;
         } catch (Exception e) {
             return "Could not start the game: " + e;

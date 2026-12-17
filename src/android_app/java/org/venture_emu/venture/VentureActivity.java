@@ -1,14 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package org.venture_emu.venture;
 
+import android.app.ActivityManager;
 import android.content.ClipboardManager;
 import android.content.Intent;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
 import android.view.Choreographer;
 import android.view.InputDevice;
 import android.view.MotionEvent;
 
 import java.io.File;
+import java.lang.ref.WeakReference;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayList;
@@ -33,6 +38,39 @@ public class VentureActivity extends SDLActivity {
             lastScrollFrame = now;
             onNativeMouse(0, MotionEvent.ACTION_SCROLL, 0, seconds * scrollRate, false);
             Choreographer.getInstance().postFrameCallback(this);
+        }
+    };
+
+    private static final Handler MAIN = new Handler(Looper.getMainLooper());
+    private static WeakReference<VentureActivity> shown = new WeakReference<>(null);
+
+    /**
+     * Once a game is shown from this app's own process beside it, the launcher's
+     * panel goes away. PICO kept it behind the game, gave it what the player pinched
+     * and then the keys: a gamepad moved through the library instead of playing.
+     * Android lets no app come back by itself: the player opens Venture again.
+     */
+    static void stepAside() {
+        MAIN.removeCallbacks(ASIDE);
+        asideUntil = SystemClock.uptimeMillis() + 30000;
+        MAIN.postDelayed(ASIDE, 1000);
+    }
+
+    private static long asideUntil;
+    private static final Runnable ASIDE = new Runnable() {
+        @Override public void run() {
+            VentureActivity activity = shown.get();
+            if (activity == null || activity.isDestroyed()) return;
+            List<ActivityManager.RunningAppProcessInfo> running =
+                    activity.getSystemService(ActivityManager.class).getRunningAppProcesses();
+            if (running != null)
+                for (ActivityManager.RunningAppProcessInfo process : running)
+                    if (process.processName.equals(activity.getPackageName() + GameHost.PROCESS)
+                            && process.importance == ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND) {
+                        activity.moveTaskToBack(true);
+                        return;
+                    }
+            if (SystemClock.uptimeMillis() < asideUntil) MAIN.postDelayed(this, 500);
         }
     };
 
@@ -144,6 +182,7 @@ public class VentureActivity extends SDLActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        shown = new WeakReference<>(this);
         SignIn.deliverIntent(getIntent());
     }
 
