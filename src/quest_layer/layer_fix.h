@@ -25,7 +25,8 @@ public:
 
 private:
   void record(const XrFrameEndInfo& info);
-  void picture(const XrSwapchainSubImage& image);
+  // `fov`: what an eye's picture covers, cut as the picture is.
+  void picture(const XrSwapchainSubImage& image, const XrFovf* fov = nullptr);
 
   std::mutex mutex_;
   std::map<XrSwapchain, XrExtent2Di> sizes_;
@@ -35,5 +36,10 @@ private:
     XrRect2Di was;
   };
   std::vector<Change> changes_;
+  struct FovChange {
+    XrFovf* at;
+    XrFovf was;
+  };
+  std::vector<FovChange> fov_changes_;
 };
 }  // namespace venture::quest_layer

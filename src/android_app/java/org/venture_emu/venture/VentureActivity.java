@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package org.venture_emu.venture;
 
+import android.content.ClipboardManager;
 import android.content.Intent;
 import android.os.Bundle;
 import android.view.Choreographer;
@@ -48,6 +49,13 @@ public class VentureActivity extends SDLActivity {
     @Override public void onPause() {
         setScrollRate(0);
         super.onPause();
+        // SDL asks its video driver's name when anything is copied anywhere, and
+        // has none while a game runs: it crashed, and took the game's passthrough
+        // with it (3.2.28, SDL_SendClipboardUpdate).
+        Object clipboard = mClipboardHandler;
+        if (clipboard instanceof ClipboardManager.OnPrimaryClipChangedListener)
+            getSystemService(ClipboardManager.class)
+                    .removePrimaryClipChangedListener((ClipboardManager.OnPrimaryClipChangedListener) clipboard);
     }
 
     @Override public void onWindowFocusChanged(boolean focused) {

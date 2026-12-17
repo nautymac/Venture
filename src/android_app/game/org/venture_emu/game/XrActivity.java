@@ -12,6 +12,7 @@ public final class XrActivity {
         try {
             System.loadLibrary("venture_quest_layer");
             nativeUse(activity);
+            Pad.listen(activity);
             return true;
         } catch (UnsatisfiedLinkError none) {
             return false;

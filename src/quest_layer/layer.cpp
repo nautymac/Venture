@@ -540,6 +540,9 @@ XRAPI_ATTR XrResult XRAPI_CALL end_frame(XrSession session, const XrFrameEndInfo
     if (release_kept_pictures()) records::write("shim: the pictures Photon's player keeps are given back");
   }
 #endif
+#ifdef __ANDROID__
+  if (instance->hand_input && info) instance->hand_input->frame(*info);
+#endif
   if (instance->layer_fix) instance->layer_fix->apply(info);
   const auto result = instance->end_frame(session, info);
   if (instance->layer_fix) instance->layer_fix->undo();
@@ -1349,6 +1352,18 @@ XRAPI_ATTR XrResult XRAPI_CALL suggest_simple(XrInstance handle, const XrInterac
   const auto path = resolve<PFN_xrStringToPath>(instance->next, handle, "xrStringToPath");
   const auto suggest = resolve<PFN_xrSuggestInteractionProfileBindings>(
       instance->next, handle, "xrSuggestInteractionProfileBindings");
+#ifdef __ANDROID__
+  if (XrActionSuggestedBinding eye; suggest && instance->hand_input && info->suggestedBindings &&
+                                    instance->hand_input->eye_binding(info->interactionProfile, eye)) {
+    std::vector<XrActionSuggestedBinding> both(info->suggestedBindings, info->suggestedBindings + info->countSuggestedBindings);
+    both.push_back(eye);
+    auto with = *info;
+    with.countSuggestedBindings = std::uint32_t(both.size());
+    with.suggestedBindings = both.data();
+    records::write("hands: the game reads the eyes too");
+    return suggest(handle, &with);
+  }
+#endif
   if (!path || !suggest) return XR_ERROR_FUNCTION_UNSUPPORTED;
   XrPath simple = XR_NULL_PATH;
   const auto result = path(handle, "/interaction_profiles/khr/simple_controller", &simple);
@@ -1835,7 +1850,7 @@ XRAPI_ATTR XrResult XRAPI_CALL create_api_layer_instance(const XrInstanceCreateI
     return true;
   };
   for (const auto& profile : controls::kProfiles) {
-    if (controls::is_touch(profile.path) || controls::is_hands(profile.path)) continue;
+    if (controls::is_touch(profile.path) || controls::is_layer_only(profile.path)) continue;
     if (profile.extension.empty() || enable(profile.extension.data()))
       state->host_profiles.push_back(&profile);
   }
@@ -1980,11 +1995,13 @@ XRAPI_ATTR XrResult XRAPI_CALL create_api_layer_instance(const XrInstanceCreateI
     state->get_pose = resolve<PFN_xrGetActionStatePose>(next, *handle, "xrGetActionStatePose");
     if (state->create_action && state->create_action_space && state->get_boolean && state->get_float &&
         state->get_vector && state->get_pose) {
-      const auto chosen = state->mappings.find(controls::kHandsProfilePath);
+      const auto resolved = [&](std::string_view path) {
+        const auto chosen = state->mappings.find(std::string(path));
+        return controls::resolve(*controls::find_profile(path), chosen == state->mappings.end() ? nullptr : &chosen->second);
+      };
       state->hand_input = std::make_unique<HandInput>(
           *handle, next,
-          controls::resolve(*controls::find_profile(controls::kHandsProfilePath),
-                            chosen == state->mappings.end() ? nullptr : &chosen->second),
+          resolved(controls::kHandsProfilePath), resolved(controls::kPadProfilePath),
           hand_eyes, hand_source, !own_hands);
     }
   }

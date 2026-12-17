@@ -66,6 +66,10 @@ inline constexpr bool is_touch(std::string_view profile) {
 // answers for it on a headset that tracks hands, and no runtime knows it.
 inline constexpr std::string_view kHandsProfilePath = "/interaction_profiles/venture/hands";
 inline constexpr bool is_hands(std::string_view profile) { return profile == kHandsProfilePath; }
+// A gamepad paired with that headset, whose buttons press while the eyes point.
+inline constexpr std::string_view kPadProfilePath = "/interaction_profiles/venture/gamepad";
+// Answered by the quest layer alone; no runtime has it.
+inline constexpr bool is_layer_only(std::string_view profile) { return is_hands(profile) || profile == kPadProfilePath; }
 inline bool emulated_known(std::span<const Emulated> list, std::string_view name) {
   for (const auto& e : list)
     if (e.name == name) return true;
@@ -407,6 +411,19 @@ inline constexpr HostInput kHandsInputs[]{
     {"/input/palm_middle/click", "Palm to face, middle pinch"},
 };
 
+inline constexpr HostInput kPadInputs[]{
+    {"/input/x/click", "X", false, 1},
+    {"/input/y/click", "Y", false, 1},
+    {"/input/a/click", "A", false, 2},
+    {"/input/b/click", "B", false, 2},
+    {"/input/menu/click", "Menu", false, 1},
+    {"/input/view/click", "View", false, 1},
+    {"/input/thumbstick", "Thumbstick"},
+    {"/input/thumbstick/click", "Thumbstick click"},
+    {"/input/trigger/value", "Trigger"},
+    {"/input/shoulder/click", "Bumper"},
+};
+
 inline constexpr Profile kProfiles[]{
     {"/interaction_profiles/valve/index_controller", "Valve Index", "knuckles bigscreen beyond", "index", "valve_controller_knu_1_0 valve_controller_knu_ev2_0",
      kIndexInputs,
@@ -484,6 +501,12 @@ inline constexpr Profile kProfiles[]{
        {"/input/little_pinch/click", "/input/palm_index/click", "", "/input/ring_drag", "", "/input/index_pinch/click",
         "/input/middle_pinch/click", ""}}},
      "/input/palm_middle/click", "Left palm to face, middle pinch"},
+    {kPadProfilePath, "Eyes and gamepad", "xbox joy-con joycon nintendo switch pico gaze", "", "", kPadInputs,
+     {{{"/input/x/click", "/input/y/click", "/input/menu/click", "/input/thumbstick", "/input/thumbstick/click",
+        "/input/trigger/value", "/input/shoulder/click", ""},
+       {"/input/a/click", "/input/b/click", "", "/input/thumbstick", "/input/thumbstick/click", "/input/trigger/value",
+        "/input/shoulder/click", ""}}},
+     "/input/menu/click", "Menu"},
 };
 
 // ---- The player's choices -------------------------------------------------
