@@ -7,6 +7,7 @@
 #ifdef __ANDROID__
 #include "quest_layer/game_repairs.h"
 #include "quest_layer/hand_input.h"
+#include "quest_layer/parallel_eyes.h"
 #include "quest_layer/surface_turn.h"
 #endif
 #ifdef __ANDROID__
@@ -1211,6 +1212,28 @@ XRAPI_ATTR XrResult XRAPI_CALL enumerate_views(XrInstance handle, XrSystemId sys
   return result;
 }
 
+// The eyes parallel, as on a Quest (parallel_eyes.h).
+XRAPI_ATTR XrResult XRAPI_CALL locate_views(XrSession session, const XrViewLocateInfo* info, XrViewState* state,
+                                           std::uint32_t capacity, std::uint32_t* count, XrView* views) {
+  auto* instance = find_session(session);
+  if (!instance) return XR_ERROR_HANDLE_INVALID;
+  const auto locate = resolve<PFN_xrLocateViews>(instance->next, instance->handle, "xrLocateViews");
+  if (!locate) return XR_ERROR_FUNCTION_UNSUPPORTED;
+  const auto result = locate(session, info, state, capacity, count, views);
+  if (result != XR_SUCCESS || !info || info->viewConfigurationType != XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO ||
+      !state || !(state->viewStateFlags & XR_VIEW_STATE_ORIENTATION_VALID_BIT) || !count || *count != 2 || capacity < 2 ||
+      !views)
+    return result;
+  auto& both = *reinterpret_cast<XrView(*)[2]>(views);
+  const auto was = both[0].fov;
+  if (parallel_eyes(both))
+    VENTURE_QUEST_RECORD_ONCE("eyes: the displays turn apart, the game draws parallel; the left covers " +
+                              std::to_string(was.angleLeft * 57.29578f) + " to " + std::to_string(was.angleRight * 57.29578f) +
+                              " degrees, and straight ahead " + std::to_string(both[0].fov.angleLeft * 57.29578f) + " to " +
+                              std::to_string(both[0].fov.angleRight * 57.29578f));
+  return result;
+}
+
 XRAPI_ATTR XrResult XRAPI_CALL recommended_resolution(XrSession session,
     const XrRecommendedLayerResolutionGetInfoMETA* info, XrRecommendedLayerResolutionMETA* out) {
   std::lock_guard lock(mutex);
@@ -1623,6 +1646,7 @@ PFN_xrVoidFunction intercept(const Instance& instance, std::string_view name) {
   const auto fn = [](auto pointer) { return reinterpret_cast<PFN_xrVoidFunction>(pointer); };
   if (name == "xrEnumerateViewConfigurationViews" && instance.display.resizes()) return fn(&enumerate_views);
   if (name == "xrGetCurrentInteractionProfile") return fn(&current_profile);
+  if (name == "xrLocateViews" && instance.layer_fix) return fn(&locate_views);
   if (name == "xrSuggestInteractionProfileBindings") return fn(&suggest_simple);
 #ifdef __ANDROID__
   if (instance.hand_input) {

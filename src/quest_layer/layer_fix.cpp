@@ -42,10 +42,11 @@ std::string describe(const XrCompositionLayerBaseHeader& layer) {
     for (std::uint32_t i = 0; eyes.views && i < eyes.viewCount; ++i) {
       const auto& eye = eyes.views[i];
       const auto& rect = eye.subImage.imageRect;
-      text += std::format(" eye {} picture {}x{}+{}+{} of {} covers {:.3f} {:.3f} {:.3f} {:.3f} from {:.4f} {:.4f} {:.4f}", i,
+      text += std::format(" eye {} picture {}x{}+{}+{} of {} covers {:.3f} {:.3f} {:.3f} {:.3f} from {:.4f} {:.4f} {:.4f} turned {:.4f} {:.4f} {:.4f} {:.4f}", i,
                           rect.extent.width, rect.extent.height, rect.offset.x, rect.offset.y, eye.subImage.imageArrayIndex,
                           std::tan(eye.fov.angleLeft), std::tan(eye.fov.angleRight), std::tan(eye.fov.angleUp),
-                          std::tan(eye.fov.angleDown), eye.pose.position.x, eye.pose.position.y, eye.pose.position.z);
+                          std::tan(eye.fov.angleDown), eye.pose.position.x, eye.pose.position.y, eye.pose.position.z,
+                          eye.pose.orientation.x, eye.pose.orientation.y, eye.pose.orientation.z, eye.pose.orientation.w);
     }
   }
   int depth = 0;
