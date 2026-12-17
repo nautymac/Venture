@@ -1998,7 +1998,8 @@ void Core::launch_game(std::string_view id, std::string_view requested,
                         {"resolution", library::resolution_environment(display)},
                         {"rate", library::frame_rate_environment(display)},
                         {"scale", library::eye_scale_environment(display)},
-                        {"overlay", library::overlay_environment(display)}};
+                        {"overlay", library::overlay_environment(display)},
+                        {"hands", settings_.hand_control}};
   headset_worker_->submit([this, install = *i, account = choice.account_key, game_id, headset_settings,
                            assets = std::move(assets)](std::stop_token stop) mutable -> Worker::Completion {
     std::string failure;

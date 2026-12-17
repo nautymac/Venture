@@ -545,9 +545,17 @@ void play_here(const library::Install& install, const fs::path& apk, const fs::p
     std::lock_guard lock(g_routes_mutex);
     g_routes[plan.package] = {install.directory, root / "obb", std::move(assets)};
   }
-  status("Starting the game\xE2\x80\xA6");
   JNIEnv* env = jni::env();
   jni::LocalFrame frame(env);
+  // Free hands as the game's controllers (quest_layer/hand_input.h): asked here,
+  // before the game covers the headset's own prompt. What is refused is left out.
+  if (const auto hands = str(paths::read_json(config), "hands"); hands != "off") {
+    status("Preparing hand control\xE2\x80\xA6");
+    env->CallStaticVoidMethod(jni::classes().installer, method(env, "askForHands", "(Z)V"),
+                              jboolean(hands != "hands"));
+    jni::take_exception(env);
+  }
+  status("Starting the game\xE2\x80\xA6");
   check(call("launchHere", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;", java_path(env, root),
              text(env, activity)));
 }

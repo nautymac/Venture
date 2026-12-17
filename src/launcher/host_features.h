@@ -60,6 +60,7 @@ enum class Feature {
   import_device,       // Import > from a headset over adb
   import_folder,       // Import > Choose folder
   install_location,    // the drive or folder a new game goes to
+  hand_control,        // free hands as the game's controllers (games as device apps)
   android_identity,    // whether a game's Android reports the emulated headset (games as device apps)
 };
 bool shown(Feature feature, const HostFeatures& host);

@@ -62,6 +62,10 @@ inline constexpr std::string_view kTouchProProfilePath = "/interaction_profiles/
 inline constexpr bool is_touch(std::string_view profile) {
   return profile == kTouchProfilePath || profile == kTouchPlusProfilePath || profile == kTouchProProfilePath;
 }
+// The player's free hands, pinches as buttons (quest_layer/hand_input.h): Venture
+// answers for it on a headset that tracks hands, and no runtime knows it.
+inline constexpr std::string_view kHandsProfilePath = "/interaction_profiles/venture/hands";
+inline constexpr bool is_hands(std::string_view profile) { return profile == kHandsProfilePath; }
 inline bool emulated_known(std::span<const Emulated> list, std::string_view name) {
   for (const auto& e : list)
     if (e.name == name) return true;
@@ -393,6 +397,16 @@ inline constexpr HostInput kGenericInputs[]{
     {"/input/squeeze/value", "Grip"},
 };
 
+inline constexpr HostInput kHandsInputs[]{
+    {"/input/index_pinch/click", "Index finger pinch"},
+    {"/input/middle_pinch/click", "Middle finger pinch"},
+    {"/input/ring_pinch/click", "Ring finger pinch"},
+    {"/input/little_pinch/click", "Little finger pinch"},
+    {"/input/ring_drag", "Ring pinch and move"},
+    {"/input/palm_index/click", "Palm to face, index pinch"},
+    {"/input/palm_middle/click", "Palm to face, middle pinch"},
+};
+
 inline constexpr Profile kProfiles[]{
     {"/interaction_profiles/valve/index_controller", "Valve Index", "knuckles bigscreen beyond", "index", "valve_controller_knu_1_0 valve_controller_knu_ev2_0",
      kIndexInputs,
@@ -464,6 +478,12 @@ inline constexpr Profile kProfiles[]{
        {"/input/primary/click", "/input/secondary/click", "", "/input/thumbstick", "/input/thumbstick/click",
         "/input/trigger/value", "/input/squeeze/value", ""}}},
      "", "Both stick clicks", "", "XR_KHR_generic_controller"},
+    {kHandsProfilePath, "Eyes and hands", "pico pinch hand tracking gaze", "", "", kHandsInputs,
+     {{{"/input/little_pinch/click", "/input/palm_index/click", "/input/palm_middle/click", "/input/ring_drag", "",
+        "/input/index_pinch/click", "/input/middle_pinch/click", ""},
+       {"/input/little_pinch/click", "/input/palm_index/click", "", "/input/ring_drag", "", "/input/index_pinch/click",
+        "/input/middle_pinch/click", ""}}},
+     "/input/palm_middle/click", "Left palm to face, middle pinch"},
 };
 
 // ---- The player's choices -------------------------------------------------

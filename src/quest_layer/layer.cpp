@@ -6,6 +6,7 @@
 #include "quest_layer/records.h"
 #ifdef __ANDROID__
 #include "quest_layer/game_repairs.h"
+#include "quest_layer/hand_input.h"
 #include "quest_layer/surface_turn.h"
 #endif
 #ifdef __ANDROID__
@@ -77,6 +78,16 @@ struct Instance {
   std::unique_ptr<AndroidOverlay> stats;
 #endif
   std::unique_ptr<LayerFix> layer_fix;  // PICO's compositor only
+#ifdef __ANDROID__
+  // Free hands as the game's controllers, and what they stand in for.
+  std::unique_ptr<HandInput> hand_input;
+  PFN_xrCreateAction create_action = nullptr;
+  PFN_xrCreateActionSpace create_action_space = nullptr;
+  PFN_xrGetActionStateBoolean get_boolean = nullptr;
+  PFN_xrGetActionStateFloat get_float = nullptr;
+  PFN_xrGetActionStateVector2f get_vector = nullptr;
+  PFN_xrGetActionStatePose get_pose = nullptr;
+#endif
   std::atomic<bool> vulkan{false};  // the session's graphics
 #ifdef __ANDROID__
   // PICO shows the pictures of an Android Surface upside down to a Vulkan game:
@@ -144,20 +155,6 @@ struct Hand {
 };
 std::map<XrHandTrackerEXT, Hand> hands;  // with XR_FB_hand_tracking_aim answered here
 
-// A pose at the hand whose -Z points away from that side's shoulder, which
-// follows the arm as Meta's does and, unlike the palm, stays still in a pinch.
-XrPosef point_from_shoulder(const XrPosef& head, const XrVector3f& hand, bool left) {
-  const auto ahead = xr::rotate(head.orientation, {0, 0, -1});
-  const float flat = std::hypot(ahead.x, ahead.z);
-  const float x = flat > 0.01f ? ahead.x / flat : 0, z = flat > 0.01f ? ahead.z / flat : -1;
-  const float side = left ? -0.16f : 0.16f;
-  const XrVector3f shoulder{head.position.x - z * side, head.position.y - 0.18f, head.position.z + x * side};
-  const XrVector3f way{hand.x - shoulder.x, hand.y - shoulder.y, hand.z - shoulder.z};
-  const float yaw = std::atan2(-way.x, -way.z), pitch = std::atan2(way.y, std::hypot(way.x, way.z));
-  const XrQuaternionf turn{0, std::sin(yaw / 2), 0, std::cos(yaw / 2)};
-  const XrQuaternionf lift{std::sin(pitch / 2), 0, 0, std::cos(pitch / 2)};
-  return {xr::multiply(turn, lift), hand};
-}
 std::unordered_map<XrInstance, std::unique_ptr<Instance>> instances;
 std::unordered_map<XrSession, Instance*> sessions;
 std::set<XrSession> collecting_metrics;  // protected by mutex, cleared in forget_session
@@ -375,6 +372,7 @@ XRAPI_ATTR XrResult XRAPI_CALL create_session(XrInstance handle, const XrSession
       hot_session.store(*session, std::memory_order_release);
     }
 #ifdef __ANDROID__
+    if (instance->hand_input && info) instance->hand_input->begin(*session, info->systemId);
     if (instance->show_stats && info)
       instance->stats.reset(new (std::nothrow) AndroidOverlay(handle, instance->next, *session, *info));
 #endif
@@ -390,6 +388,7 @@ XRAPI_ATTR XrResult XRAPI_CALL destroy_session(XrSession session) {
   if (!instance) return XR_ERROR_HANDLE_INVALID;
 #ifdef __ANDROID__
   if (session == instance->timing_session) instance->stats.reset();
+  if (instance->hand_input) instance->hand_input->end();
   {
     std::lock_guard lock(instance->window_mutex);
     for (const auto& [chain, window] : instance->windows) release_window(window);
@@ -450,6 +449,9 @@ XRAPI_ATTR XrResult XRAPI_CALL destroy_space(XrSpace space) {
   // Action and extension spaces go straight to the runtime. The Android
   // loader has one active runtime for the process.
   const auto destroy = newest ? newest->destroy_space : nullptr;
+#ifdef __ANDROID__
+  if (newest && newest->hand_input) newest->hand_input->space_destroyed(space);
+#endif
   lock.unlock();
   return destroy ? destroy(space) : XR_ERROR_HANDLE_INVALID;
 }
@@ -525,6 +527,9 @@ XRAPI_ATTR XrResult XRAPI_CALL locate_spaces(XrSession session, const XrSpacesLo
     XrSpaceLocation location{XR_TYPE_SPACE_LOCATION, velocities ? &velocity : nullptr};
     const auto result = instance->locate_space(info->spaces[i], info->baseSpace, info->time, &location);
     if (XR_FAILED(result)) return result;
+#ifdef __ANDROID__
+    if (instance->hand_input) instance->hand_input->locate(info->spaces[i], info->baseSpace, info->time, location);
+#endif
     locations->locations[i] = {location.locationFlags, location.pose};
     if (velocities)
       velocities->velocities[i] = {velocity.velocityFlags, velocity.linearVelocity, velocity.angularVelocity};
@@ -1035,6 +1040,20 @@ XRAPI_ATTR XrResult XRAPI_CALL locate_hand_joints(XrHandTrackerEXT tracker, cons
   }
   if (aim) *link = aim->next;
   const auto result = locate(tracker, info, out);
+#ifdef __ANDROID__
+  if (hand.instance->hand_input) {
+    // The hand is a controller, and a Quest has the one or the other.
+    if (aim) {
+      *link = aim;
+      aim->status = 0;
+    }
+    if (XR_SUCCEEDED(result)) {
+      out->isActive = XR_FALSE;
+      for (std::uint32_t i = 0; i < out->jointCount && out->jointLocations; ++i) out->jointLocations[i].locationFlags = 0;
+    }
+    return result;
+  }
+#endif
   if (!aim) return result;
   *link = aim;
   if (XR_FAILED(result)) return result;
@@ -1121,6 +1140,9 @@ XRAPI_ATTR XrResult XRAPI_CALL current_profile(XrSession session, XrPath user, X
       instance->next, instance->handle, "xrGetCurrentInteractionProfile");
   if (!get) return XR_ERROR_FUNCTION_UNSUPPORTED;
   const auto result = get(session, user, out);
+#ifdef __ANDROID__
+  if (XR_SUCCEEDED(result) && out && instance->hand_input && instance->hand_input->profile(user, *out)) return result;
+#endif
   if (XR_SUCCEEDED(result) && out && out->interactionProfile != XR_NULL_PATH) {
     std::lock_guard lock(instance->profile_mutex);
     if (auto it = instance->translated_profiles.find(out->interactionProfile);
@@ -1132,10 +1154,88 @@ XRAPI_ATTR XrResult XRAPI_CALL current_profile(XrSession session, XrPath user, X
   return result;
 }
 
+#ifdef __ANDROID__
+// Free hands as the game's controllers (hand_input.h): the calls it needs to
+// know of, and the ones it answers.
+XRAPI_ATTR XrResult XRAPI_CALL create_action(XrActionSet set, const XrActionCreateInfo* info, XrAction* action) {
+  std::unique_lock lock(mutex);
+  auto* instance = newest;
+  lock.unlock();
+  if (!instance || !instance->create_action) return XR_ERROR_HANDLE_INVALID;
+  const auto result = instance->create_action(set, info, action);
+  if (XR_SUCCEEDED(result) && info && action && instance->hand_input) instance->hand_input->action_created(*action, *info);
+  return result;
+}
+XRAPI_ATTR XrResult XRAPI_CALL create_action_space(XrSession session, const XrActionSpaceCreateInfo* info,
+                                                   XrSpace* space) {
+  auto* instance = find_session(session);
+  if (!instance) return XR_ERROR_HANDLE_INVALID;
+  const auto result = instance->create_action_space(session, info, space);
+  if (XR_SUCCEEDED(result) && info && space) instance->hand_input->space_created(*space, *info);
+  return result;
+}
+XRAPI_ATTR XrResult XRAPI_CALL attach_sets(XrSession session, const XrSessionActionSetsAttachInfo* info) {
+  auto* instance = find_session(session);
+  if (!instance) return XR_ERROR_HANDLE_INVALID;
+  return info ? instance->hand_input->attach(session, *info) : XR_ERROR_VALIDATION_FAILURE;
+}
+XRAPI_ATTR XrResult XRAPI_CALL sync_actions(XrSession session, const XrActionsSyncInfo* info) {
+  auto* instance = find_session(session);
+  if (!instance) return XR_ERROR_HANDLE_INVALID;
+  return info ? instance->hand_input->sync(session, *info, instance->predicted_time.load(std::memory_order_relaxed))
+              : XR_ERROR_VALIDATION_FAILURE;
+}
+XRAPI_ATTR XrResult XRAPI_CALL boolean_state(XrSession session, const XrActionStateGetInfo* info,
+                                             XrActionStateBoolean* state) {
+  auto* instance = find_session(session);
+  if (!instance) return XR_ERROR_HANDLE_INVALID;
+  const auto result = instance->get_boolean(session, info, state);
+  if (XR_SUCCEEDED(result) && info && state) instance->hand_input->boolean(*info, *state);
+  return result;
+}
+XRAPI_ATTR XrResult XRAPI_CALL float_state(XrSession session, const XrActionStateGetInfo* info,
+                                           XrActionStateFloat* state) {
+  auto* instance = find_session(session);
+  if (!instance) return XR_ERROR_HANDLE_INVALID;
+  const auto result = instance->get_float(session, info, state);
+  if (XR_SUCCEEDED(result) && info && state) instance->hand_input->number(*info, *state);
+  return result;
+}
+XRAPI_ATTR XrResult XRAPI_CALL vector_state(XrSession session, const XrActionStateGetInfo* info,
+                                            XrActionStateVector2f* state) {
+  auto* instance = find_session(session);
+  if (!instance) return XR_ERROR_HANDLE_INVALID;
+  const auto result = instance->get_vector(session, info, state);
+  if (XR_SUCCEEDED(result) && info && state) instance->hand_input->vector(*info, *state);
+  return result;
+}
+XRAPI_ATTR XrResult XRAPI_CALL pose_state(XrSession session, const XrActionStateGetInfo* info, XrActionStatePose* state) {
+  auto* instance = find_session(session);
+  if (!instance) return XR_ERROR_HANDLE_INVALID;
+  const auto result = instance->get_pose(session, info, state);
+  if (XR_SUCCEEDED(result) && info && state) instance->hand_input->pose(*info, *state);
+  return result;
+}
+XRAPI_ATTR XrResult XRAPI_CALL locate_space(XrSpace space, XrSpace base, XrTime time, XrSpaceLocation* location) {
+  auto* instance = hot_instance.load(std::memory_order_acquire);
+  if (!instance) {
+    std::lock_guard lock(mutex);
+    instance = newest;
+  }
+  if (!instance || !instance->locate_space) return XR_ERROR_HANDLE_INVALID;
+  const auto result = instance->locate_space(space, base, time, location);
+  if (XR_SUCCEEDED(result) && location && instance->hand_input) instance->hand_input->locate(space, base, time, *location);
+  return result;
+}
+#endif
+
 XRAPI_ATTR XrResult XRAPI_CALL suggest_simple(XrInstance handle, const XrInteractionProfileSuggestedBinding* info) {
   auto* instance = find_instance(handle);
   if (!instance) return XR_ERROR_HANDLE_INVALID;
   if (!info) return XR_ERROR_VALIDATION_FAILURE;
+#ifdef __ANDROID__
+  if (instance->hand_input) instance->hand_input->suggested(*info);
+#endif
   const auto path = resolve<PFN_xrStringToPath>(instance->next, handle, "xrStringToPath");
   const auto suggest = resolve<PFN_xrSuggestInteractionProfileBindings>(
       instance->next, handle, "xrSuggestInteractionProfileBindings");
@@ -1369,6 +1469,14 @@ XRAPI_ATTR XrResult XRAPI_CALL poll_event(XrInstance handle, XrEventDataBuffer* 
   }
   const auto result = instance->poll(handle, out);
   if (result != XR_EVENT_UNAVAILABLE) return result;
+#ifdef __ANDROID__
+  if (instance->hand_input && instance->hand_input->profile_changed()) {
+    const XrEventDataInteractionProfileChanged changed{XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED, nullptr,
+                                                       instance->timing_session};
+    std::memcpy(out, &changed, sizeof(changed));
+    return XR_SUCCESS;
+  }
+#endif
   std::lock_guard lock(instance->discovery_mutex);
   for (auto& item : instance->discoveries) {
     if (item.events == 2) continue;
@@ -1391,6 +1499,21 @@ PFN_xrVoidFunction intercept(const Instance& instance, std::string_view name) {
   if (name == "xrEnumerateViewConfigurationViews" && instance.display.resizes()) return fn(&enumerate_views);
   if (name == "xrGetCurrentInteractionProfile") return fn(&current_profile);
   if (name == "xrSuggestInteractionProfileBindings") return fn(&suggest_simple);
+#ifdef __ANDROID__
+  if (instance.hand_input) {
+    if (name == "xrCreateAction") return fn(&create_action);
+    if (name == "xrCreateActionSpace") return fn(&create_action_space);
+    if (name == "xrAttachSessionActionSets") return fn(&attach_sets);
+    if (name == "xrSyncActions") return fn(&sync_actions);
+    if (name == "xrGetActionStateBoolean") return fn(&boolean_state);
+    if (name == "xrGetActionStateFloat") return fn(&float_state);
+    if (name == "xrGetActionStateVector2f") return fn(&vector_state);
+    if (name == "xrGetActionStatePose") return fn(&pose_state);
+    if (name == "xrLocateSpace") return fn(&locate_space);
+    if (name == "xrLocateSpaces" || name == "xrLocateSpacesKHR") return fn(&locate_spaces);
+    if (name == "xrPollEvent" && instance.poll) return fn(&poll_event);
+  }
+#endif
   if (name == "xrGetInstanceProcAddr") return fn(&get_instance_proc_addr);
   if (name == "xrGetInstanceProperties") return fn(&instance_properties);
   if (name == "xrGetSystemProperties") return fn(&system_properties);
@@ -1511,6 +1634,9 @@ XRAPI_ATTR XrResult XRAPI_CALL create_api_layer_instance(const XrInstanceCreateI
   }
   const auto* link = layer_info->nextInfo;
   auto state = std::make_unique<Instance>();
+#ifdef __ANDROID__
+  std::string hand_control = "off";
+#endif
   try {
     const auto [file, hz] = records::launch_context(about);
     if (hz >= 30 && hz <= 240)
@@ -1520,6 +1646,7 @@ XRAPI_ATTR XrResult XRAPI_CALL create_api_layer_instance(const XrInstanceCreateI
       state->mappings = controls::decode(str(settings, "controls"));
 #ifdef __ANDROID__
       state->show_stats = str(settings, "overlay") == "on";
+      hand_control = str(settings, "hands");
 #endif
       const auto controller = str(settings, "controller");
       if (controller == "touch") state->preferred_profile = controls::kTouchProfilePath;
@@ -1594,11 +1721,30 @@ XRAPI_ATTR XrResult XRAPI_CALL create_api_layer_instance(const XrInstanceCreateI
     return true;
   };
   for (const auto& profile : controls::kProfiles) {
-    if (controls::is_touch(profile.path)) continue;
+    if (controls::is_touch(profile.path) || controls::is_hands(profile.path)) continue;
     if (profile.extension.empty() || enable(profile.extension.data()))
       state->host_profiles.push_back(&profile);
   }
   if (state->display.rate > 0) state->runtime_refresh = enable("XR_FB_display_refresh_rate");
+#endif
+#ifdef __ANDROID__
+  // Automatic, the empty setting, is for PICO: its hands need Venture's help. A
+  // game made for hands alone keeps them as hands.
+  const bool pico = available.contains("XR_BD_controller_interaction");
+  bool hand_eyes = false, hand_source = false;
+  bool hand_play = hand_control == "hands" || hand_control == "eyes" || (hand_control.empty() && pico);
+  if (const auto* required = std::getenv("VENTURE_HANDS_REQUIRED"); required && *required == '1') hand_play = false;
+  if (hand_play) {
+    const auto also = [&](const char* extension) {
+      if (!available.contains(extension)) return false;
+      if (std::ranges::none_of(names, [&](const char* name) { return std::string_view(name) == extension; }))
+        names.push_back(extension);
+      return true;
+    };
+    hand_play = also(XR_EXT_HAND_TRACKING_EXTENSION_NAME);
+    hand_source = hand_play && also(XR_EXT_HAND_TRACKING_DATA_SOURCE_EXTENSION_NAME);
+    hand_eyes = hand_play && hand_control != "hands" && also(XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME);
+  }
 #endif
 
   XrApiLayerCreateInfo next_info = *layer_info;
@@ -1703,6 +1849,25 @@ XRAPI_ATTR XrResult XRAPI_CALL create_api_layer_instance(const XrInstanceCreateI
     if (state->runtime_refresh) line += "; refresh rates the runtime lists but refuses are granted";
     records::write(line);
   }
+#ifdef __ANDROID__
+  if (hand_play) {
+    state->create_action = resolve<PFN_xrCreateAction>(next, *handle, "xrCreateAction");
+    state->create_action_space = resolve<PFN_xrCreateActionSpace>(next, *handle, "xrCreateActionSpace");
+    state->get_boolean = resolve<PFN_xrGetActionStateBoolean>(next, *handle, "xrGetActionStateBoolean");
+    state->get_float = resolve<PFN_xrGetActionStateFloat>(next, *handle, "xrGetActionStateFloat");
+    state->get_vector = resolve<PFN_xrGetActionStateVector2f>(next, *handle, "xrGetActionStateVector2f");
+    state->get_pose = resolve<PFN_xrGetActionStatePose>(next, *handle, "xrGetActionStatePose");
+    if (state->create_action && state->create_action_space && state->get_boolean && state->get_float &&
+        state->get_vector && state->get_pose) {
+      const auto chosen = state->mappings.find(controls::kHandsProfilePath);
+      state->hand_input = std::make_unique<HandInput>(
+          *handle, next,
+          controls::resolve(*controls::find_profile(controls::kHandsProfilePath),
+                            chosen == state->mappings.end() ? nullptr : &chosen->second),
+          hand_eyes, hand_source);
+    }
+  }
+#endif
   std::lock_guard lock(mutex);
   newest = state.get();
   instances[*handle] = std::move(state);
