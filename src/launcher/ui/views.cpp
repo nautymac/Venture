@@ -5819,6 +5819,9 @@ void App::check_update() {
       update::finish_folder_update(paths::executable().parent_path());
       return [] {};
     });
+#ifdef __ANDROID__
+  return;  // a build of this fork: the project's updates have another signature and not this one's games
+#endif
   if (!settings_.check_updates || options_.offline || options_.launch_requested ||
       venture::environment::getenv("FLATPAK_ID"))
     return;

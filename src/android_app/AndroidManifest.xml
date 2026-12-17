@@ -107,6 +107,13 @@
             </intent-filter>
         </activity>
 
+        <activity android:name=".SignInActivity"
+            android:exported="false"
+            android:windowSoftInputMode="adjustResize"
+            android:configChanges="locale|keyboard|keyboardHidden|navigation|orientation|screenLayout|uiMode|screenSize|smallestScreenSize|density|layoutDirection|fontScale">
+            <layout android:defaultWidth="1024dp" android:defaultHeight="720dp" />
+        </activity>
+
         <!-- A game runs here, in a process of its own: GameHost puts the
              game's activity, loaded from its unchanged APK, in this entry's
              place. The launch markers make a headset's shell start it in VR. -->
