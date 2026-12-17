@@ -113,11 +113,11 @@ public class PlatformInit extends ContentProvider {
                     context.getPackageName(), PackageManager.GET_CONFIGURATIONS).reqFeatures;
             if (features == null) return;
             for (FeatureInfo f : features) {
-                if (f != null && "oculus.software.handtracking".equals(f.name)
-                        && (f.flags & FeatureInfo.FLAG_REQUIRED) != 0) {
-                    Os.setenv("VENTURE_HANDS_REQUIRED", "1", true);
-                    break;
-                }
+                if (f == null || !"oculus.software.handtracking".equals(f.name)) continue;
+                // The game knows hands, and then whether it knows nothing else.
+                Os.setenv("VENTURE_HANDS_KNOWN", "1", true);
+                if ((f.flags & FeatureInfo.FLAG_REQUIRED) != 0) Os.setenv("VENTURE_HANDS_REQUIRED", "1", true);
+                break;
             }
         } catch (PackageManager.NameNotFoundException | ErrnoException ignored) {
             // The app keeps the runtime's default inputs.

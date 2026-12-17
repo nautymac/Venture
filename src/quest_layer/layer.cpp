@@ -202,6 +202,49 @@ void forget_session(XrSession session) {
 void* activity_vm = nullptr;  // use_activity
 void* activity_object = nullptr;
 #endif
+#ifdef __ANDROID__
+// While one lives, the game's activity names the app it runs in, Venture, on this
+// thread. PICO's services compare the name the runtime read with the app that
+// calls them, and refused the game's: no passthrough.
+class HostName {
+ public:
+  HostName() {
+    auto* vm = static_cast<JavaVM*>(activity_vm);
+    if (!vm || !activity_object || vm->GetEnv(reinterpret_cast<void**>(&env_), JNI_VERSION_1_6) != JNI_OK) return;
+    if (env_->ExceptionCheck() || env_->PushLocalFrame(8) != JNI_OK) return;
+    auto activity = static_cast<jobject>(activity_object);
+    const auto base = env_->GetMethodID(env_->GetObjectClass(activity), "getBaseContext", "()Landroid/content/Context;");
+    const auto context = base ? env_->CallObjectMethod(activity, base) : nullptr;
+    // A game installed on its own has its own name, and no such method.
+    speak_ = context ? env_->GetMethodID(env_->GetObjectClass(context), "speakAsHost", "(Z)V") : nullptr;
+    env_->ExceptionClear();
+    if (speak_) {
+      context_ = env_->NewGlobalRef(context);
+      env_->CallVoidMethod(context_, speak_, jboolean(true));
+      env_->ExceptionClear();
+    }
+    env_->PopLocalFrame(nullptr);
+  }
+  ~HostName() {
+    if (!context_) return;
+    const auto thrown = env_->ExceptionOccurred();
+    env_->ExceptionClear();
+    env_->CallVoidMethod(context_, speak_, jboolean(false));
+    env_->ExceptionClear();
+    env_->DeleteGlobalRef(context_);
+    if (thrown) env_->Throw(thrown), env_->DeleteLocalRef(thrown);
+  }
+  HostName(const HostName&) = delete;
+  HostName& operator=(const HostName&) = delete;
+
+ private:
+  JNIEnv* env_ = nullptr;
+  jobject context_ = nullptr;
+  jmethodID speak_ = nullptr;
+};
+#else
+struct HostName {};
+#endif
 Instance* newest = nullptr;
 // The next link of the latest xrCreateApiLayerInstance, for calls without an
 // instance (global functions).
@@ -345,7 +388,10 @@ xr::LayerBudget layer_budget(const Instance& instance, XrSystemId system) {
 XRAPI_ATTR XrResult XRAPI_CALL create_session(XrInstance handle, const XrSessionCreateInfo* info, XrSession* session) {
   auto* instance = find_instance(handle);
   if (!instance) return XR_ERROR_HANDLE_INVALID;
-  const auto result = instance->create_session(handle, info, session);
+  const auto result = [&] {
+    [[maybe_unused]] const HostName name;
+    return instance->create_session(handle, info, session);
+  }();
 #ifdef VENTURE_TEST_XR_FALLBACKS
   records::write("Test xrCreateSession result=" + std::to_string(result));
 #endif
@@ -1027,26 +1073,42 @@ XRAPI_ATTR XrResult XRAPI_CALL locate_hand_joints(XrHandTrackerEXT tracker, cons
       resolve<PFN_xrLocateHandJointsEXT>(hand.instance->next, hand.instance->handle, "xrLocateHandJointsEXT");
   if (!locate) return XR_ERROR_FUNCTION_UNSUPPORTED;
   if (!out || !info) return XR_ERROR_VALIDATION_FAILURE;
-  // The runtime does not know the aim structure; it stays out of its sight.
+  // The runtime does not know what is answered here; it stays out of its sight.
   XrHandTrackingAimStateFB* aim = nullptr;
+  XrHandTrackingScaleFB* scale = nullptr;
+  XrHandJointVelocitiesEXT* velocities = nullptr;
+  struct Taken {
+    void** link;
+    XrBaseOutStructure* node;
+  };
+  std::array<Taken, 2> taken{};
+  std::size_t count = 0;
   void** link = &out->next;
   for (int depth = 0; *link && depth < 16; ++depth) {
     auto* node = static_cast<XrBaseOutStructure*>(*link);
-    if (node->type == XR_TYPE_HAND_TRACKING_AIM_STATE_FB) {
-      aim = reinterpret_cast<XrHandTrackingAimStateFB*>(node);
-      break;
+    const bool aims = node->type == XR_TYPE_HAND_TRACKING_AIM_STATE_FB && !aim &&
+                      hand.instance->emulates("XR_FB_hand_tracking_aim");
+    const bool scales = node->type == XR_TYPE_HAND_TRACKING_SCALE_FB && !scale &&
+                        hand.instance->emulates("XR_FB_hand_tracking_mesh");
+    if (node->type == XR_TYPE_HAND_JOINT_VELOCITIES_EXT) velocities = reinterpret_cast<XrHandJointVelocitiesEXT*>(node);
+    if (aims) aim = reinterpret_cast<XrHandTrackingAimStateFB*>(node);
+    if (scales) scale = reinterpret_cast<XrHandTrackingScaleFB*>(node);
+    if (aims || scales) {
+      taken[count++] = {link, node};
+      *link = node->next;
+    } else {
+      link = reinterpret_cast<void**>(&node->next);
     }
-    link = reinterpret_cast<void**>(&node->next);
   }
-  if (aim) *link = aim->next;
   const auto result = locate(tracker, info, out);
+  while (count) {
+    const auto& back = taken[--count];
+    *back.link = back.node;
+  }
 #ifdef __ANDROID__
-  if (hand.instance->hand_input) {
+  if (hand.instance->hand_input && hand.instance->hand_input->stands_in()) {
     // The hand is a controller, and a Quest has the one or the other.
-    if (aim) {
-      *link = aim;
-      aim->status = 0;
-    }
+    if (aim) aim->status = 0;
     if (XR_SUCCEEDED(result)) {
       out->isActive = XR_FALSE;
       for (std::uint32_t i = 0; i < out->jointCount && out->jointLocations; ++i) out->jointLocations[i].locationFlags = 0;
@@ -1054,9 +1116,10 @@ XRAPI_ATTR XrResult XRAPI_CALL locate_hand_joints(XrHandTrackerEXT tracker, cons
     return result;
   }
 #endif
-  if (!aim) return result;
-  *link = aim;
   if (XR_FAILED(result)) return result;
+  if (scale)
+    if (const auto scaled = xr::hand_scale(hand.left, *out, velocities, *scale); XR_FAILED(scaled)) return scaled;
+  if (!aim) return result;
   xr::hand_aim(*out, hand.pinching, *aim);
   constexpr auto placed = XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
   XrSpaceLocation head{XR_TYPE_SPACE_LOCATION};
@@ -1064,6 +1127,11 @@ XRAPI_ATTR XrResult XRAPI_CALL locate_hand_joints(XrHandTrackerEXT tracker, cons
       XR_SUCCEEDED(hand.instance->locate_space(hand.head, info->baseSpace, info->time, &head)) &&
       (head.locationFlags & placed) == placed)
     aim->aimPose = point_from_shoulder(head.pose, aim->aimPose.position, hand.left);
+#ifdef __ANDROID__
+  if (bool menu = false; (aim->status & XR_HAND_TRACKING_AIM_VALID_BIT_FB) && hand.instance->hand_input &&
+                         hand.instance->hand_input->aim(hand.left, info->baseSpace, info->time, aim->aimPose, menu) && menu)
+    aim->status |= XR_HAND_TRACKING_AIM_MENU_PRESSED_BIT_FB;
+#endif
   if (const bool index = hand.pinching[0]; index != hand.was) {
     static std::atomic<int> written{0};
     if (written.fetch_add(1, std::memory_order_relaxed) < 12)
@@ -1076,6 +1144,48 @@ XRAPI_ATTR XrResult XRAPI_CALL locate_hand_joints(XrHandTrackerEXT tracker, cons
     found->second.was = hand.was;
   }
   return result;
+}
+
+#ifdef __ANDROID__
+// PICO shows the passthrough but takes no style for it, and Meta's plugin asks
+// again with every change: answered here. Games dim the room mostly with pictures
+// of their own; the records tell of one that asks for anything else.
+XRAPI_ATTR XrResult XRAPI_CALL set_passthrough_style(XrPassthroughLayerFB layer, const XrPassthroughStyleFB* style) {
+  Instance* instance;
+  {
+    std::lock_guard lock(mutex);
+    instance = newest;
+  }
+  if (!instance) return XR_ERROR_HANDLE_INVALID;
+  if (!style || style->type != XR_TYPE_PASSTHROUGH_STYLE_FB) return XR_ERROR_VALIDATION_FAILURE;
+  const auto set = resolve<PFN_xrPassthroughLayerSetStyleFB>(instance->next, instance->handle, "xrPassthroughLayerSetStyleFB");
+  const auto result = set ? set(layer, style) : XR_ERROR_FUNCTION_UNSUPPORTED;
+  if (result != XR_ERROR_FEATURE_UNSUPPORTED) return result;
+  static std::mutex written_mutex;
+  static std::string last;
+  static int written = 0;
+  const auto* next = static_cast<const XrBaseInStructure*>(style->next);
+  const auto line = "shim: passthrough style left out: opacity " + std::to_string(style->textureOpacityFactor) + ", edges " +
+                    std::to_string(style->edgeColor.a) + ", colours " + std::to_string(next ? int(next->type) : 0);
+  std::lock_guard lock(written_mutex);
+  if (line != last && written++ < 16) records::write(line);
+  last = line;
+  return XR_SUCCESS;
+}
+#endif
+
+// XR_FB_hand_tracking_mesh: the shape a game draws its hands with, where the
+// runtime has none to give. Without it Meta's SDK draws no hand at all.
+XRAPI_ATTR XrResult XRAPI_CALL get_hand_mesh(XrHandTrackerEXT tracker, XrHandTrackingMeshFB* mesh) {
+  bool left;
+  {
+    std::lock_guard lock(mutex);
+    const auto found = hands.find(tracker);
+    if (found == hands.end()) return XR_ERROR_HANDLE_INVALID;
+    left = found->second.left;
+  }
+  VENTURE_QUEST_RECORD_ONCE(std::string("hands: the game draws the layer's hands"));
+  return xr::copy_hand_mesh(xr::hand_model(left), mesh);
 }
 
 XRAPI_ATTR XrResult XRAPI_CALL get_instance_proc_addr(XrInstance handle, const char* name, PFN_xrVoidFunction* function);
@@ -1548,7 +1658,11 @@ PFN_xrVoidFunction intercept(const Instance& instance, std::string_view name) {
     if (name == "xrDestroyFoveationProfileFB") return fn(&destroy_profile);
   }
   if (name == "xrDestroySession") return fn(&destroy_session);
-  if (instance.emulates("XR_FB_hand_tracking_aim")) {
+#ifdef __ANDROID__
+  if (name == "xrPassthroughLayerSetStyleFB" && instance.layer_fix) return fn(&set_passthrough_style);
+#endif
+  if (name == "xrGetHandMeshFB" && instance.emulates("XR_FB_hand_tracking_mesh")) return fn(&get_hand_mesh);
+  if (instance.emulates("XR_FB_hand_tracking_aim") || instance.emulates("XR_FB_hand_tracking_mesh")) {
     if (name == "xrCreateHandTrackerEXT") return fn(&create_hand_tracker);
     if (name == "xrDestroyHandTrackerEXT") return fn(&destroy_hand_tracker);
     if (name == "xrLocateHandJointsEXT") return fn(&locate_hand_joints);
@@ -1729,11 +1843,14 @@ XRAPI_ATTR XrResult XRAPI_CALL create_api_layer_instance(const XrInstanceCreateI
 #endif
 #ifdef __ANDROID__
   // Automatic, the empty setting, is for PICO: its hands need Venture's help. A
-  // game made for hands alone keeps them as hands.
+  // game made for hands alone keeps them as hands, and so does one that knows
+  // both: it has its own way to press and to show them, and only the eyes help.
   const bool pico = available.contains("XR_BD_controller_interaction");
   bool hand_eyes = false, hand_source = false;
   bool hand_play = hand_control == "hands" || hand_control == "eyes" || (hand_control.empty() && pico);
   if (const auto* required = std::getenv("VENTURE_HANDS_REQUIRED"); required && *required == '1') hand_play = false;
+  const auto* knows = std::getenv("VENTURE_HANDS_KNOWN");
+  const bool own_hands = knows && *knows == '1' && requested_extension(XR_EXT_HAND_TRACKING_EXTENSION_NAME);
   if (hand_play) {
     const auto also = [&](const char* extension) {
       if (!available.contains(extension)) return false;
@@ -1770,7 +1887,11 @@ XRAPI_ATTR XrResult XRAPI_CALL create_api_layer_instance(const XrInstanceCreateI
 #endif
   forwarded.enabledExtensionCount = static_cast<std::uint32_t>(names.size());
   forwarded.enabledExtensionNames = names.data();
-  auto result = link->nextCreateApiLayerInstance(&forwarded, &next_info, handle);
+  const auto create_below = [&] {
+    [[maybe_unused]] const HostName name;
+    return link->nextCreateApiLayerInstance(&forwarded, &next_info, handle);
+  };
+  auto result = create_below();
 
   const auto requested = info->applicationInfo.apiVersion;
   if (result == XR_ERROR_API_VERSION_UNSUPPORTED && XR_VERSION_MAJOR(requested) == 1 && XR_VERSION_MINOR(requested) == 1) {
@@ -1787,7 +1908,7 @@ XRAPI_ATTR XrResult XRAPI_CALL create_api_layer_instance(const XrInstanceCreateI
     }
     forwarded.enabledExtensionCount = static_cast<std::uint32_t>(names.size());
     forwarded.enabledExtensionNames = names.data();
-    result = link->nextCreateApiLayerInstance(&forwarded, &next_info, handle);
+    result = create_below();
   }
   if (XR_FAILED(result)) {
     std::vector<std::string_view> lacking;
@@ -1864,7 +1985,7 @@ XRAPI_ATTR XrResult XRAPI_CALL create_api_layer_instance(const XrInstanceCreateI
           *handle, next,
           controls::resolve(*controls::find_profile(controls::kHandsProfilePath),
                             chosen == state->mappings.end() ? nullptr : &chosen->second),
-          hand_eyes, hand_source);
+          hand_eyes, hand_source, !own_hands);
     }
   }
 #endif

@@ -28,9 +28,15 @@ XrPosef point_from_shoulder(const XrPosef& head, const XrVector3f& hand, bool le
 
 class HandInput {
  public:
-  // `eyes`: what the player looks at is what the controllers point at.
+  // `eyes`: what the player looks at is what the hands point at. Without
+  // `stand_in` the game has hands of its own: it keeps its controllers and its
+  // hands as they are, and only asks where a hand points (aim).
   HandInput(XrInstance instance, PFN_xrGetInstanceProcAddr next, const controls::Resolved& controls, bool eyes,
-            bool data_source);
+            bool data_source, bool stand_in);
+  bool stands_in() const { return stand_in_; }
+  // From the hand to what it points at, in `base`; `menu` is the left hand's pinch
+  // with its palm toward the face, a Quest's menu button without controllers.
+  bool aim(bool left, XrSpace base, XrTime time, XrPosef& out, bool& menu);
 
   // The game's own bindings for a Touch controller, as it suggested them.
   void suggested(const XrInteractionProfileSuggestedBinding& info);
@@ -66,8 +72,11 @@ class HandInput {
     bool active = false, reported = false;
     XrTime seen = 0;
     std::array<bool, 4> pinching{};
+    // The finger that pinches, -1 for none: one at a time, until the hand opens.
+    int finger = -1;
+    bool open = true;
     bool palm = false;                                      // the pinch began with the palm toward the face
-    XrPosef aim{{0, 0, 0, 1}, {}}, grip{{0, 0, 0, 1}, {}};  // in local_
+    XrPosef aim{{0, 0, 0, 1}, {}}, grip{{0, 0, 0, 1}, {}}, pointing{{0, 0, 0, 1}, {}};  // in local_
     XrVector3f at{}, speed{};
     // Where the hand was, and what was looked at, as a pinch began.
     XrVector3f began{}, drag_began{}, target{};
@@ -103,7 +112,7 @@ class HandInput {
   XrInstance instance_;
   PFN_xrGetInstanceProcAddr next_;
   controls::Resolved controls_;
-  bool eyes_, data_source_;
+  bool eyes_, data_source_, stand_in_;
   std::mutex mutex_;
   XrSession session_ = XR_NULL_HANDLE;
   std::array<Hand, 2> hands_{};
