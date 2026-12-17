@@ -16,6 +16,10 @@ final class SignIn {
     private static final int AUTH = 0x5642;
 
     static boolean open(Activity activity, Intent view) {
+        if ("pico".equalsIgnoreCase(android.os.Build.MANUFACTURER) || "pico".equalsIgnoreCase(android.os.Build.BRAND)) {
+            activity.startActivity(new Intent(activity, SignInActivity.class).setData(view.getData()));
+            return true;
+        }
         // AndroidX AuthTabIntent's wire contract. Older browsers fall back
         // to a Custom Tab or ordinary VIEW and the manifest's callback.
         Bundle options = new Bundle();
