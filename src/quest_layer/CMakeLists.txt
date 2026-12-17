@@ -24,7 +24,8 @@ set(VENTURE_QUEST_LAYER_EXTENSIONS
   XR_META_headset_id:2
   XR_META_spatial_entity_discovery:1
   XR_KHR_locate_spaces:1
-  XR_FB_hand_tracking_aim:2)
+  XR_FB_hand_tracking_aim:2
+  XR_FB_hand_tracking_mesh:3)
 set(venture_quest_layer_name XR_APILAYER_VENTURE_quest_compat)
 
 set(venture_quest_layer_code "")

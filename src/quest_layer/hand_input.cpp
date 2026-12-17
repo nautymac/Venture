@@ -80,8 +80,13 @@ XrPath HandInput::path(const char* text) {
 }
 
 HandInput::HandInput(XrInstance instance, PFN_xrGetInstanceProcAddr next, const controls::Resolved& controls, bool eyes,
-                     bool data_source)
-    : instance_(instance), next_(next), controls_(controls), eyes_(eyes), data_source_(data_source) {
+                     bool data_source, bool stand_in)
+    : instance_(instance),
+      next_(next),
+      controls_(controls),
+      eyes_(eyes),
+      data_source_(data_source),
+      stand_in_(stand_in) {
   find(string_to_path_, "xrStringToPath");
   find(path_to_string_, "xrPathToString");
   find(locate_, "xrLocateSpace");
@@ -126,6 +131,7 @@ HandInput::HandInput(XrInstance instance, PFN_xrGetInstanceProcAddr next, const 
 }
 
 void HandInput::suggested(const XrInteractionProfileSuggestedBinding& info) {
+  if (!stand_in_) return;
   auto text = [&](XrPath id) -> std::string {
     char buffer[XR_MAX_PATH_LENGTH];
     std::uint32_t size = 0;
@@ -211,7 +217,8 @@ void HandInput::begin(XrSession session, XrSystemId system) {
     info.poseInActionSpace.orientation.w = 1;
     if (XR_FAILED(create_action_space_(session, &info, &eye_))) eye_ = XR_NULL_HANDLE;
   }
-  std::string line = "hands: free hands are the controllers; hand tracking ";
+  std::string line = stand_in_ ? "hands: free hands are the controllers; hand tracking "
+                               : "hands: the game has hands of its own; hand tracking ";
   line += told && tracking.supportsHandTracking && hands_[0].tracker && hands_[1].tracker ? "ready" : "missing";
   if (eyes_) line += told && eyes.supportsEyeGazeInteraction && eye_ ? ", eyes ready" : ", eyes missing";
   records::write(line);
@@ -311,6 +318,8 @@ void HandInput::sample_hand(Hand& hand, int side, XrTime time, const XrPosef& he
     if (hand.active && time - hand.seen > kKept) {
       hand.active = hand.holding = false;
       hand.pinching = {};
+      hand.finger = -1;
+      hand.open = true;
       hand.now = {};
       static int written = 0;
       if (written++ < 6) records::write(std::string("hands: ") + (side ? "right" : "left") + " out of sight");
@@ -330,10 +339,25 @@ void HandInput::sample_hand(Hand& hand, int side, XrTime time, const XrPosef& he
     if (written++ < 6) records::write(std::string("hands: ") + (side ? "right" : "left") + " is a controller");
   }
 
+  // The fingers move together: the middle one comes along to the thumb when the
+  // index finger pinches. One pinch is one finger, the index finger where it is
+  // near, and the next begins with the hand open again.
+  const std::array<float, 4> strengths{state.pinchStrengthIndex, state.pinchStrengthMiddle, state.pinchStrengthRing,
+                                       state.pinchStrengthLittle};
+  const float closing = *std::ranges::max_element(strengths);
+  if (hand.finger >= 0 && !hand.pinching[std::size_t(hand.finger)]) hand.finger = -1;
+  if (closing < 0.5f) hand.open = true;
+  if (hand.finger < 0 && hand.open && any_of(hand.pinching)) {
+    const auto strongest = int(std::ranges::max_element(strengths) - strengths.begin());
+    const int finger = strengths[0] > 0.45f ? 0 : strongest;
+    if (hand.pinching[std::size_t(finger)]) {
+      hand.finger = finger;
+      hand.open = false;
+    }
+  }
+
   // Which way the palm faces as a pinch begins decides what the pinch is.
-  const bool any = any_of(hand.pinching);
-  const float closing = std::max({state.pinchStrengthIndex, state.pinchStrengthMiddle, state.pinchStrengthRing,
-                                  state.pinchStrengthLittle});
+  const bool any = hand.finger >= 0;
   if (!any && closing < 0.5f) {
     const auto& palm = list[XR_HAND_JOINT_PALM_EXT].pose;
     const auto out = xr::rotate(palm.orientation, {0, -1, 0});
@@ -342,7 +366,7 @@ void HandInput::sample_hand(Hand& hand, int side, XrTime time, const XrPosef& he
 
   // What is looked at as the fingers start to close is what the pinch takes: the
   // eyes move on before the fingers meet. The hand then moves it.
-  const bool holding = any || closing > 0.5f;
+  const bool holding = any || (hand.open && closing > 0.5f);
   const auto target_of = [](const XrPosef& from) { return add(from.position, scale(ahead(from), kReach)); };
   if (holding && !hand.holding) {
     hand.began = at;
@@ -358,16 +382,17 @@ void HandInput::sample_hand(Hand& hand, int side, XrTime time, const XrPosef& he
     hand.aim = {look(sub(target, head.position)), head.position};
     pointing = {look(sub(target, at)), at};
   }
+  hand.pointing = pointing;
   hand.aim = turned(controls_.offsets[side], hand.aim);
   hand.grip = turned(controls_.offsets[side], held(pointing));
 
   Frame now;
-  now.pressed[index] = hand.pinching[0] && !hand.palm;
-  now.pressed[middle] = hand.pinching[1] && !hand.palm;
-  now.pressed[ring] = hand.pinching[2];
-  now.pressed[little] = hand.pinching[3];
-  now.pressed[palm_index] = hand.pinching[0] && hand.palm;
-  now.pressed[palm_middle] = hand.pinching[1] && hand.palm;
+  now.pressed[index] = hand.finger == 0 && !hand.palm;
+  now.pressed[middle] = hand.finger == 1 && !hand.palm;
+  now.pressed[ring] = hand.finger == 2;
+  now.pressed[little] = hand.finger == 3;
+  now.pressed[palm_index] = hand.finger == 0 && hand.palm;
+  now.pressed[palm_middle] = hand.finger == 1 && hand.palm;
   if (now.pressed[ring]) {
     if (!hand.before.pressed[ring]) hand.drag_began = at;
     const float yaw = yaw_of(head);
@@ -394,7 +419,7 @@ void HandInput::sample_hand(Hand& hand, int side, XrTime time, const XrPosef& he
 std::vector<int> HandInput::sides(const XrActionStateGetInfo& info) {
   std::vector<int> out;
   for (int side = 0; side < 2; ++side)
-    if (hands_[side].active && (info.subactionPath == XR_NULL_PATH || info.subactionPath == hands_[side].user))
+    if (stand_in_ && hands_[side].active && (info.subactionPath == XR_NULL_PATH || info.subactionPath == hands_[side].user))
       out.push_back(side);
   return out;
 }
@@ -479,7 +504,7 @@ bool HandInput::pose(const XrActionStateGetInfo& info, XrActionStatePose& state)
 bool HandInput::locate(XrSpace space, XrSpace base, XrTime time, XrSpaceLocation& out) {
   std::lock_guard lock(mutex_);
   const auto found = spaces_.find(space);
-  if (found == spaces_.end() || !local_ || !locate_) return false;
+  if (!stand_in_ || found == spaces_.end() || !local_ || !locate_) return false;
   const auto action = actions_.find(found->second.action);
   if (action == actions_.end()) return false;
   for (int side = 0; side < 2; ++side) {
@@ -510,7 +535,7 @@ bool HandInput::locate(XrSpace space, XrSpace base, XrTime time, XrSpaceLocation
 bool HandInput::profile(XrPath user, XrInteractionProfileState& state) {
   std::lock_guard lock(mutex_);
   for (const auto& hand : hands_)
-    if (hand.user == user && hand.active && touch_ != XR_NULL_PATH) {
+    if (stand_in_ && hand.user == user && hand.active && touch_ != XR_NULL_PATH) {
       state.interactionProfile = touch_;
       return true;
     }
@@ -520,6 +545,17 @@ bool HandInput::profile_changed() {
   std::lock_guard lock(mutex_);
   bool changed = false;
   for (auto& hand : hands_) changed |= std::exchange(hand.reported, hand.active) != hand.active;
-  return changed && session_;
+  return changed && session_ && stand_in_;
+}
+bool HandInput::aim(bool left, XrSpace base, XrTime time, XrPosef& out, bool& menu) {
+  std::lock_guard lock(mutex_);
+  const auto& hand = hands_[left ? 0 : 1];
+  XrSpaceLocation origin{XR_TYPE_SPACE_LOCATION};
+  if (!hand.active || !local_ || !locate_ || XR_FAILED(locate_(local_, base, time, &origin)) ||
+      (origin.locationFlags & kPlaced) != kPlaced)
+    return false;
+  out = xr::compose(origin.pose, hand.pointing);
+  menu = left && hand.now.pressed[palm_index];
+  return true;
 }
 }  // namespace venture::quest_layer

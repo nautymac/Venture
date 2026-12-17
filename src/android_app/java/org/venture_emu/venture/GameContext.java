@@ -33,7 +33,19 @@ final class GameContext extends ContextWrapper {
         this.game = game;
     }
 
-    @Override public String getPackageName() { return game.applicationInfo.packageName; }
+    // Set while the headset's runtime asks on this thread: its services check the
+    // name against the app that calls them, and that app is Venture.
+    private static final ThreadLocal<Boolean> HOST = new ThreadLocal<>();
+
+    /** Called by the OpenXR layer around the runtime's own setup (quest_layer/layer.cpp, HostName). */
+    void speakAsHost(boolean host) {
+        if (host) HOST.set(true);
+        else HOST.remove();
+    }
+
+    @Override public String getPackageName() {
+        return HOST.get() != null ? super.getPackageName() : game.applicationInfo.packageName;
+    }
     @Override public String getPackageCodePath() { return game.apk.getPath(); }
     @Override public String getPackageResourcePath() { return game.apk.getPath(); }
     @Override public ApplicationInfo getApplicationInfo() { return game.applicationInfo; }
