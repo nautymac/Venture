@@ -36,6 +36,12 @@
          through its broker. -->
     <uses-permission android:name="org.khronos.openxr.permission.OPENXR" />
     <uses-permission android:name="org.khronos.openxr.permission.OPENXR_SYSTEM" />
+    <!-- For the games, which run in Venture's game process. -->
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="com.picovr.permission.HAND_TRACKING" />
+    <uses-feature android:name="android.hardware.vr.headtracking" android:required="false" />
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
     <queries>
         <intent>
             <action android:name="android.intent.action.OPEN_DOCUMENT" />
@@ -54,7 +60,10 @@
     <application
         android:label="@string/app_name"
         android:icon="@drawable/ic_launcher"
+        android:appComponentFactory="org.venture_emu.venture.GameHost"
+        android:largeHeap="true"
         android:allowBackup="false"
+        android:debuggable="true"
         android:requestLegacyExternalStorage="true"
         android:extractNativeLibs="false"
         android:hardwareAccelerated="true"
@@ -67,6 +76,8 @@
              (https://developer.android.com/develop/xr/openxr/get-started).
              Other headsets have no such library, so it is not required. -->
         <uses-native-library android:name="libopenxr.google.so" android:required="false" />
+        <!-- PICO OS 6 names this one in /product/etc/openxr/1/active_runtime.json. -->
+        <uses-native-library android:name="libopenxr_forwardloader.so" android:required="false" />
 
         <!-- Every configuration change, assetsPaths included, reaches the activity
              (onConfigurationChanged) instead of recreating it. SDL cannot recreate
@@ -93,6 +104,29 @@
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="oculus" />
                 <data android:scheme="oculus-client" />
+            </intent-filter>
+        </activity>
+
+        <!-- A game runs here, in a process of its own: GameHost puts the
+             game's activity, loaded from its unchanged APK, in this entry's
+             place. The launch markers make a headset's shell start it in VR. -->
+        <activity android:name=".GameActivity"
+            android:process=":game"
+            android:exported="false"
+            android:launchMode="singleTask"
+            android:taskAffinity="org.venture_emu.venture.game"
+            android:screenOrientation="landscape"
+            android:resizeableActivity="false"
+            android:excludeFromRecents="false"
+            android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen"
+            android:configChanges="mcc|mnc|locale|touchscreen|keyboard|keyboardHidden|navigation|orientation|screenLayout|uiMode|screenSize|smallestScreenSize|density|layoutDirection|colorMode|grammaticalGender|fontWeightAdjustment|fontScale|assetsPaths">
+            <meta-data android:name="pvr.app.type" android:value="vr" />
+            <meta-data android:name="com.oculus.vr.focusaware" android:value="true" />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="com.picovr.intent.category.VR" />
+                <category android:name="org.khronos.openxr.intent.category.IMMERSIVE_HMD" />
+                <category android:name="android.intent.category.XR" />
             </intent-filter>
         </activity>
 

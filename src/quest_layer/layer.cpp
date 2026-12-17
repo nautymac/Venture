@@ -5,6 +5,8 @@
 #include "quest_layer/records.h"
 #ifdef __ANDROID__
 #include "quest_layer/android_overlay.h"
+#include <jni.h>
+#define XR_USE_PLATFORM_ANDROID
 #endif
 #include "common/controls.h"
 #include "runtime/core/device_identity.h"
@@ -13,6 +15,9 @@
 #include "runtime/xr/performance_metrics.h"
 #if __has_include(<vulkan/vulkan.h>)
 #include "runtime/xr/sampler_types.h"
+#endif
+#ifdef __ANDROID__
+#include <openxr/openxr_platform.h>
 #endif
 
 #include <algorithm>
@@ -145,6 +150,10 @@ void forget_session(XrSession session) {
   std::erase_if(chains, [&](const auto& entry) { return entry.second.session == session; });
 }
 
+#ifdef __ANDROID__
+void* activity_vm = nullptr;  // use_activity
+void* activity_object = nullptr;
+#endif
 Instance* newest = nullptr;
 // The next link of the latest xrCreateApiLayerInstance, for calls without an
 // instance (global functions).
@@ -1357,6 +1366,24 @@ XRAPI_ATTR XrResult XRAPI_CALL create_api_layer_instance(const XrInstanceCreateI
   XrApiLayerCreateInfo next_info = *layer_info;
   next_info.nextInfo = link->next;
   XrInstanceCreateInfo forwarded = *info;
+#ifdef __ANDROID__
+  // Meta's runtime creates an instance without XR_KHR_android_create_instance
+  // (Unity's OVRPlugin asks one for the headset's ID before its own), which the
+  // extension's specification requires on Android and PICO's runtime insists on.
+  XrInstanceCreateInfoAndroidKHR android{XR_TYPE_INSTANCE_CREATE_INFO_ANDROID_KHR, info->next, activity_vm,
+                                         activity_object};
+  bool named = false;
+  for (auto* next = static_cast<const XrBaseInStructure*>(info->next); next; next = next->next)
+    named |= next->type == XR_TYPE_INSTANCE_CREATE_INFO_ANDROID_KHR;
+  if (!named && activity_vm && activity_object && available.contains(XR_KHR_ANDROID_CREATE_INSTANCE_EXTENSION_NAME)) {
+    if (std::ranges::none_of(names, [](const char* name) {
+          return std::string_view(name) == XR_KHR_ANDROID_CREATE_INSTANCE_EXTENSION_NAME;
+        }))
+      names.push_back(XR_KHR_ANDROID_CREATE_INSTANCE_EXTENSION_NAME);
+    forwarded.next = &android;
+    records::write("instance: named the game's activity, which the game left out");
+  }
+#endif
   forwarded.enabledExtensionCount = static_cast<std::uint32_t>(names.size());
   forwarded.enabledExtensionNames = names.data();
   auto result = link->nextCreateApiLayerInstance(&forwarded, &next_info, handle);
@@ -1443,6 +1470,13 @@ XRAPI_ATTR XrResult XRAPI_CALL create_api_layer_instance(const XrInstanceCreateI
 }  // namespace
 
 std::span<const Extension> emulated_extensions() { return kEmulated; }
+
+void use_activity([[maybe_unused]] void* vm, [[maybe_unused]] void* activity) {
+#ifdef __ANDROID__
+  activity_vm = vm;
+  activity_object = activity;
+#endif
+}
 
 XrResult negotiate(const XrNegotiateLoaderInfo* loader, const char*, XrNegotiateApiLayerRequest* request) {
   if (!loader || !request || loader->structType != XR_LOADER_INTERFACE_STRUCT_LOADER_INFO ||

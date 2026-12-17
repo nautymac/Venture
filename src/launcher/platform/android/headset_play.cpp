@@ -14,6 +14,7 @@
 #include "runtime/core/device_identity.h"
 #include "common/android/game_adapter.h"
 #include "common/android/headset_games.h"
+#include "common/android/manifest.h"
 #include "common/download/manager.h"
 #include "common/json.h"
 #include "common/log.h"
@@ -355,8 +356,43 @@ void copy_to_obb(const std::string& package, const std::vector<fs::path>& files,
              text(env, package), array, text(env, subdir)));
 }
 
+// The folder a game runs from in Venture's own game process (Game.java).
+fs::path here_folder(const fs::path& data, std::string_view package) {
+  if (!paths::safe_name(package)) throw std::runtime_error("The game's package name is not valid.");
+  return data / "headset" / "here" / paths::from_utf8(package);
+}
+
+// A read-only second name for `from`, or a copy where the folders are on
+// different storage. Android loads code only from files nobody can write.
+void place(const fs::path& from, const fs::path& to) {
+  std::error_code ec;
+  fs::remove(to, ec);
+  fs::create_hard_link(from, to, ec);
+  if (ec) fs::copy_file(from, to, fs::copy_options::overwrite_existing);
+}
+void read_only(const fs::path& file) {
+  fs::permissions(file, fs::perms::owner_read | fs::perms::group_read, fs::perm_options::replace);
+}
+
+// Expansion and asset files for a game run from `folder`.
+void place_obb(const fs::path& folder, const std::vector<fs::path>& files) {
+  fs::create_directories(folder);
+  for (const auto& file : files) {
+    if (std::error_code ec; !fs::is_regular_file(file, ec)) continue;
+    const auto target = folder / file.filename();
+    if (file.filename() == "venture-settings.json" || file.filename() == "plan.json") {
+      std::error_code ec;
+      fs::remove(target, ec);
+      fs::copy_file(file, target);
+    } else if (std::error_code ec; !fs::exists(target, ec) || fs::file_size(target, ec) != fs::file_size(file, ec)) {
+      place(file, target);
+    }
+  }
+}
+
 struct AssetRoute {
   fs::path install;
+  fs::path here;  // the game's obb folder when it runs in Venture's game process
   std::function<Json(const Json&)> handler;
 };
 std::mutex g_routes_mutex;
@@ -365,7 +401,7 @@ std::map<std::string, AssetRoute, std::less<>> g_routes;
 
 void serve_assets(std::string package, fs::path install, std::function<Json(const Json&)> handler) {
   std::lock_guard lock(g_routes_mutex);
-  g_routes[std::move(package)] = {std::move(install), std::move(handler)};
+  g_routes[std::move(package)] = {std::move(install), {}, std::move(handler)};
 }
 
 std::optional<Json> asset_request(std::string_view package, const Json& request) {
@@ -380,6 +416,17 @@ std::optional<Json> asset_request(std::string_view package, const Json& request)
   // The download lands in Venture's copy of the game; the game reads its OBB folder.
   const auto op = str(request, "op"), name = str(request, "name");
   try {
+    if (!route.here.empty()) {
+      if (op == "asset.status" && field(reply, "ok") == true && field(reply, "state").is_number_integer() &&
+          reply["state"].get<int>() == static_cast<int>(download::State::complete)) {
+        place_obb(route.here, {route.install / "plan.json", route.install / paths::from_utf8(name)});
+      } else if (op == "asset.delete" && field(reply, "success") == true && paths::safe_name(name)) {
+        std::error_code ec;
+        fs::remove(route.here / paths::from_utf8(name), ec);
+        place_obb(route.here, {route.install / "plan.json"});
+      }
+      return reply;
+    }
     if (op == "asset.status" && field(reply, "ok") == true && field(reply, "state").is_number_integer() &&
         reply["state"].get<int>() == static_cast<int>(download::State::complete))
       copy_to_obb(std::string(package), {route.install / "plan.json", route.install / paths::from_utf8(name)});
@@ -406,6 +453,104 @@ HostFeatures host_features() { return device_app_features(); }
 }  // namespace venture::launcher
 
 namespace venture::launcher::headset {
+namespace {
+// Runs the game in Venture's own game process (Game.java, GameHost.java) from
+// the APK as the store delivered it: nothing is rewritten, signed or installed.
+// What adapt_game would write into a copy of the APK goes into files beside it:
+// Venture's stand-ins for Meta's libraries, its Java classes and the OpenXR
+// layer's manifest. As on a PC, the game's account and purchase are checked
+// with Meta through the Platform broker.
+void play_here(const library::Install& install, const fs::path& apk, const fs::path& config, const std::string& account,
+               const fs::path& data, std::function<Json(const Json&)> assets, std::stop_token stop,
+               const std::function<void(std::string)>& status) {
+  const auto& plan = install.plan;
+  const auto root = here_folder(data, plan.package);
+  const auto stamp_path = root / "stamp";
+  const auto manifest = android::read_apk(apk);
+  // The activity a headset's shell starts (manifest.h, launches_2d).
+  std::string activity;
+  for (std::string_view category :
+       {"com.oculus.intent.category.VR", "android.intent.category.INFO", "android.intent.category.LAUNCHER"})
+    for (const auto& filter : manifest.launch_filters)
+      if (activity.empty() && !filter.alias && std::ranges::find(filter.categories, category) != filter.categories.end())
+        activity = filter.activity;
+  if (activity.empty()) throw std::runtime_error("This game has no VR activity to start.");
+  if (activity.starts_with(".")) activity = plan.package + activity;
+  else if (activity.find('.') == std::string::npos) activity = plan.package + "." + activity;
+
+  const auto wanted = stamp(plan) + " here-2";
+  if (read_text(stamp_path) != wanted) {
+    status("Preparing the game for this headset\xE2\x80\xA6");
+    const auto adapted = nh::plan(nh::profile(apk), host());
+    if (!adapted.blockers.empty()) throw std::runtime_error(adapted.blockers.front());
+    if (adapted.execution != nh::Execution::native || (!adapted.abi.empty() && adapted.abi != "arm64-v8a"))
+      throw std::runtime_error("This game has no 64-bit ARM code; Venture cannot run it on this headset yet.");
+    std::error_code ec;
+    fs::remove(stamp_path, ec);
+    const auto parts = root / "parts";
+    for (const char* name : {"parts", "lib", "dex", "extra"}) fs::remove_all(root / name, ec);
+    for (const char* name : {"lib", "dex", "extra", "obb", "data"}) fs::create_directories(root / name);
+    const auto edit = android::adapt_game(apk, adapted, jni::app().apk, parts);
+    place(apk, root / "base.apk");
+    read_only(root / "base.apk");
+    const std::string lib = "lib/" + adapted.abi + "/";
+    android::Archive archive(apk);
+    for (const auto& entry : archive.entries()) {
+      if (!entry.name.starts_with(lib) || !entry.name.ends_with(".so") || edit.files.contains(entry.name)) continue;
+      const auto target = root / "lib" / paths::from_utf8(entry.name.substr(lib.size()));
+      std::ofstream out(target, std::ios::binary | std::ios::trunc);
+      archive.extract(entry, [&](std::span<const std::uint8_t> chunk) {
+        out.write(reinterpret_cast<const char*>(chunk.data()), std::streamsize(chunk.size()));
+      }, stop);
+      out.close();
+      if (!out) throw std::runtime_error("Could not unpack the game's libraries: the storage may be full.");
+      read_only(target);
+    }
+    for (const auto& [name, file] : edit.files) {
+      if (!name.starts_with(lib)) continue;
+      const auto target = root / "lib" / paths::from_utf8(name.substr(lib.size()));
+      fs::copy_file(file, target, fs::copy_options::overwrite_existing);
+      read_only(target);
+    }
+    for (const auto& [name, bytes] : edit.bytes) {
+      fs::path target;
+      if (name.ends_with(".dex")) target = root / "dex" / paths::from_utf8(name);
+      else if (name.starts_with("assets/")) target = root / "extra" / paths::from_utf8(name);
+      else if (name.starts_with(lib) && !archive.find(name)) target = root / "lib" / paths::from_utf8(name.substr(lib.size()));
+      else if (name.starts_with(lib) && std::ranges::any_of(adapted.replace, [&](const auto& one) { return lib + one.library == name; }))
+        target = root / "lib" / paths::from_utf8(name.substr(lib.size()));
+      else continue;  // the manifest, or a change to one of the game's own libraries: not made here
+      fs::create_directories(target.parent_path());
+      fs::remove(target, ec);
+      std::ofstream out(target, std::ios::binary | std::ios::trunc);
+      out.write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
+      out.close();
+      if (!out) throw std::runtime_error("Could not write " + paths::utf8(target) + ".");
+      read_only(target);
+    }
+    fs::remove_all(parts, ec);
+    paths::atomic_write(stamp_path, wanted);
+    log::info("headset", "prepared {} {} to run here ({} replacements, layer {})", plan.package, plan.version,
+              adapted.replace.size(), adapted.quest_layer);
+  }
+  std::vector<fs::path> files{install.directory / "plan.json", config};
+  for (const auto& f : plan.files)
+    if (f.kind == "obb" || f.kind == "asset") files.push_back(install.directory / paths::from_utf8(f.name));
+  place_obb(root / "obb", files);
+  android::record_headset_game(data, {plan.package, plan.app_id, plan.binary_id, version_code(plan), plan.version,
+                                      account.empty() ? "local" : account});
+  if (assets) {
+    std::lock_guard lock(g_routes_mutex);
+    g_routes[plan.package] = {install.directory, root / "obb", std::move(assets)};
+  }
+  status("Starting the game\xE2\x80\xA6");
+  JNIEnv* env = jni::env();
+  jni::LocalFrame frame(env);
+  check(call("launchHere", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;", java_path(env, root),
+             text(env, activity)));
+}
+}  // namespace
+
 void use_runtime(const fs::path& file) { g_runtime_file = file; }
 
 void play(const library::Install& install, const std::string& account, const fs::path& data,
@@ -449,6 +594,10 @@ void play(const library::Install& install, const std::string& account, const fs:
   // presents through its system properties. Where games already know the
   // device by its own (a Pico, a Pimax), only a game whose settings ask
   // (native_host::presents_headset). A Meta headset reports itself.
+  // A game run in Venture's own process is told it is on the headset it was
+  // made for, as on a PC: without Meta's library names Unity's Oculus plugin
+  // ends the app on any other maker's device.
+  if (str(effective, "headsetRun") != "install" && str(effective, "identity").empty()) effective["identity"] = "headset";
   if (const auto* device = named_device_identity(str(effective, "headset")))
     if (const auto product = android_build(host(), str(effective, "identity"), *device)) {
       effective["androidBuild"] = {{"MANUFACTURER", std::string(product->manufacturer)},
@@ -458,6 +607,8 @@ void play(const library::Install& install, const std::string& account, const fs:
                                    {"PRODUCT", std::string(product->name)}};
     }
   paths::atomic_write(config, effective.dump());
+  if (str(effective, "headsetRun") != "install")
+    return play_here(install, apk, config, account, data, std::move(assets), stop, status);
   const std::int64_t version = version_code(plan);
   // Use the same signed-out slot as the desktop broker. Do not change an
   // existing game's account when the user cancels an update.
