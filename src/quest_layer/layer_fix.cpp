@@ -12,6 +12,20 @@
 
 namespace venture::quest_layer {
 namespace {
+// The one swapchain of a layer that shows a picture rather than the game's eyes.
+XrSwapchain swapchain_of(const XrCompositionLayerBaseHeader& layer) {
+  switch (layer.type) {
+    case XR_TYPE_COMPOSITION_LAYER_QUAD: return reinterpret_cast<const XrCompositionLayerQuad&>(layer).subImage.swapchain;
+    case XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR:
+      return reinterpret_cast<const XrCompositionLayerCylinderKHR&>(layer).subImage.swapchain;
+    case XR_TYPE_COMPOSITION_LAYER_EQUIRECT_KHR:
+      return reinterpret_cast<const XrCompositionLayerEquirectKHR&>(layer).subImage.swapchain;
+    case XR_TYPE_COMPOSITION_LAYER_EQUIRECT2_KHR:
+      return reinterpret_cast<const XrCompositionLayerEquirect2KHR&>(layer).subImage.swapchain;
+    default: return XR_NULL_HANDLE;
+  }
+}
+
 std::string describe(const XrCompositionLayerBaseHeader& layer) {
   std::string text = std::format("type {} flags {:#x}", int(layer.type), std::uint64_t(layer.layerFlags));
   if (layer.type == XR_TYPE_COMPOSITION_LAYER_QUAD) {
@@ -106,10 +120,14 @@ const XrFrameEndInfo* LayerFix::apply(const XrFrameEndInfo* info) {
   }
 #endif
   record(*info);
-  if (!changes_) return info;
+  {
+    std::lock_guard lock(mutex_);
+    if (!changes_ && external_.empty()) return info;
+  }
   const auto has = [&](Change change) { return (changes_ & change) != 0; };
   layers_.clear();
   const XrCompositionLayerBaseHeader* projection = nullptr;
+  std::vector<const XrCompositionLayerBaseHeader*> last;
   for (std::uint32_t i = 0; i < info->layerCount; ++i) {
     const auto* layer = info->layers[i];
     if (!layer) {
@@ -119,11 +137,39 @@ const XrFrameEndInfo* LayerFix::apply(const XrFrameEndInfo* info) {
     const bool main = layer->type == XR_TYPE_COMPOSITION_LAYER_PROJECTION;
     if (main && has(kNoProjection)) continue;
     if (layer->type == XR_TYPE_COMPOSITION_LAYER_PASSTHROUGH_FB && has(kNoPassthrough)) continue;
+    bool video = false;
+    if (const auto chain = swapchain_of(*layer)) {
+      std::lock_guard lock(mutex_);
+      if (const auto found = external_.find(chain); found != external_.end()) {
+        if (!found->second) continue;
+        video = true;
+      }
+    }
+    if (layer->type == XR_TYPE_COMPOSITION_LAYER_QUAD) {
+      const auto& quad = reinterpret_cast<const XrCompositionLayerQuad&>(*layer);
+      if (has(video ? kNoVideo : kNoOthers)) continue;
+      if (video && has(kVideoBoth)) {
+        if (quad.eyeVisibility == XR_EYE_VISIBILITY_RIGHT) continue;
+        auto* at = const_cast<XrEyeVisibility*>(&quad.eyeVisibility);
+        eyes_.push_back({at, *at});
+        *at = XR_EYE_VISIBILITY_BOTH;
+      }
+    }
+    if (video && has(kVideoPlain)) {
+      flags(*layer, 0);
+      const void** at = const_cast<const void**>(&layer->next);
+      links_.push_back({at, *at});
+      *at = nullptr;
+    }
     if (has(kNoSettings)) unlink(*layer, XR_TYPE_COMPOSITION_LAYER_SETTINGS_FB);
     if (has(kNoDepthTest)) unlink(*layer, XR_TYPE_COMPOSITION_LAYER_DEPTH_TEST_FB);
     if (has(kNoBlend)) unlink(*layer, XR_TYPE_COMPOSITION_LAYER_ALPHA_BLEND_FB);
     if (has(kNoColorScale)) unlink(*layer, XR_TYPE_COMPOSITION_LAYER_COLOR_SCALE_BIAS_KHR);
     if (has(kNoLayout)) unlink(*layer, XR_TYPE_COMPOSITION_LAYER_IMAGE_LAYOUT_FB);
+    if (video && has(kVideoLast)) {
+      last.push_back(layer);
+      continue;
+    }
     auto value = layer->layerFlags;
     if (main && has(kUnpremultiplied)) value |= XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT;
     if (has(kNoUnpremultiplied)) value &= ~XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT;
@@ -137,15 +183,27 @@ const XrFrameEndInfo* LayerFix::apply(const XrFrameEndInfo* info) {
     }
     layers_.push_back(layer);
   }
+  layers_.insert(layers_.end(), last.begin(), last.end());
   info_ = *info;
   info_.layerCount = std::uint32_t(layers_.size());
   info_.layers = layers_.data();
   return &info_;
 }
 
+void LayerFix::external(XrSwapchain chain, bool ready) {
+  std::lock_guard lock(mutex_);
+  external_[chain] = ready;
+}
+void LayerFix::forget(XrSwapchain chain) {
+  std::lock_guard lock(mutex_);
+  external_.erase(chain);
+}
+
 void LayerFix::undo() {
   for (auto it = links_.rbegin(); it != links_.rend(); ++it) *it->at = it->was;
   for (auto it = flags_.rbegin(); it != flags_.rend(); ++it) *it->at = it->was;
+  for (auto it = eyes_.rbegin(); it != eyes_.rend(); ++it) *it->at = it->was;
+  eyes_.clear();
   links_.clear();
   flags_.clear();
 }

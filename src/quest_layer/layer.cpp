@@ -5,6 +5,10 @@
 #include "quest_layer/layer_fix.h"
 #include "quest_layer/records.h"
 #ifdef __ANDROID__
+#include "quest_layer/surface_relay.h"
+#include <sys/system_properties.h>
+#endif
+#ifdef __ANDROID__
 #include "quest_layer/android_overlay.h"
 #include <jni.h>
 #define XR_USE_PLATFORM_ANDROID
@@ -65,6 +69,11 @@ struct Instance {
   std::unique_ptr<AndroidOverlay> stats;
 #endif
   std::unique_ptr<LayerFix> layer_fix;  // PICO's compositor only
+#ifdef __ANDROID__
+  std::vector<std::byte> vulkan;  // the session's, for relays
+  std::mutex relay_mutex;
+  std::map<XrSwapchain, std::unique_ptr<SurfaceRelay>> relays;
+#endif
   std::vector<const controls::Profile*> host_profiles;
   const DeviceIdentity* device = &native_device_identity();
   bool runtime_local_floor = false;              // XR_EXT_local_floor enabled downstream
@@ -322,6 +331,7 @@ XRAPI_ATTR XrResult XRAPI_CALL create_session(XrInstance handle, const XrSession
       hot_session.store(*session, std::memory_order_release);
     }
 #ifdef __ANDROID__
+    if (instance->layer_fix && info) instance->vulkan = SurfaceRelay::binding(*info);
     if (instance->show_stats && info)
       instance->stats.reset(new (std::nothrow) AndroidOverlay(handle, instance->next, *session, *info));
 #endif
@@ -337,6 +347,11 @@ XRAPI_ATTR XrResult XRAPI_CALL destroy_session(XrSession session) {
   if (!instance) return XR_ERROR_HANDLE_INVALID;
 #ifdef __ANDROID__
   if (session == instance->timing_session) instance->stats.reset();
+  {
+    std::lock_guard lock(instance->relay_mutex);
+    for (const auto& [chain, relay] : instance->relays) instance->layer_fix->forget(chain);
+    instance->relays.clear();
+  }
 #endif
   const auto result = instance->destroy_session(session);
   if (XR_SUCCEEDED(result)) {
@@ -425,6 +440,15 @@ XRAPI_ATTR XrResult XRAPI_CALL end_frame(XrSession session, const XrFrameEndInfo
 #ifdef __ANDROID__
   if (instance->stats && session == instance->timing_session)
     info = instance->stats->append(info, display_rate(*instance));
+#endif
+#ifdef __ANDROID__
+  if (instance->layer_fix) {
+    std::lock_guard lock(instance->relay_mutex);
+    for (const auto& [chain, relay] : instance->relays) {
+      relay->update();
+      instance->layer_fix->external(chain, relay->shown());
+    }
+  }
 #endif
   if (instance->layer_fix) info = instance->layer_fix->apply(info);
   const auto result = instance->end_frame(session, info);
@@ -850,6 +874,66 @@ XRAPI_ATTR XrResult XRAPI_CALL create_swapchain(XrSession session, const XrSwapc
   return result;
 }
 
+#ifdef __ANDROID__
+XRAPI_ATTR XrResult XRAPI_CALL create_android_surface(XrSession session, const XrSwapchainCreateInfo* info,
+                                                      XrSwapchain* out, jobject* surface) {
+  auto* instance = find_session(session);
+  if (!instance) return XR_ERROR_HANDLE_INVALID;
+  if (!info || !out || !surface) return XR_ERROR_VALIDATION_FAILURE;
+  char native[PROP_VALUE_MAX]{};  // debug.venture.relay=0: the runtime's own, for comparison
+  const bool relayed = __system_property_get("debug.venture.relay", native) <= 0 || native[0] != '0';
+  JNIEnv* env = nullptr;
+  if (relayed && activity_vm &&
+      static_cast<JavaVM*>(activity_vm)->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) == JNI_OK) {
+    std::lock_guard lock(instance->relay_mutex);
+    if (auto relay = SurfaceRelay::create(env, instance->handle, instance->next, session, instance->vulkan, info->width,
+                                          info->height)) {
+      *out = relay->swapchain();
+      *surface = relay->surface();
+      instance->layer_fix->external(*out, false);
+      instance->relays[*out] = std::move(relay);
+      return XR_SUCCESS;
+    }
+  }
+  const auto create = resolve<PFN_xrCreateSwapchainAndroidSurfaceKHR>(instance->next, instance->handle,
+                                                                     "xrCreateSwapchainAndroidSurfaceKHR");
+  const auto result = create ? create(session, info, out, surface) : XR_ERROR_FUNCTION_UNSUPPORTED;
+  records::write("Android surface swapchain " + std::to_string(info->width) + "x" + std::to_string(info->height) +
+                 " is the runtime's: " + std::to_string(int(result)));
+  if (XR_SUCCEEDED(result)) instance->layer_fix->external(*out, true);
+  return result;
+}
+
+// Destroys a relay with its swapchain; false for any other swapchain.
+bool destroy_relay(XrSwapchain swapchain) {
+  std::vector<Instance*> all;
+  {
+    std::lock_guard lock(mutex);
+    for (const auto& [handle, instance] : instances) all.push_back(instance.get());
+  }
+  for (auto* instance : all) {
+    std::lock_guard lock(instance->relay_mutex);
+    if (instance->relays.erase(swapchain)) {
+      instance->layer_fix->forget(swapchain);
+      return true;
+    }
+    if (instance->layer_fix) instance->layer_fix->forget(swapchain);
+  }
+  return false;
+}
+
+XRAPI_ATTR XrResult XRAPI_CALL destroy_any_swapchain(XrSwapchain swapchain) {
+  if (destroy_relay(swapchain)) return XR_SUCCESS;
+  PFN_xrDestroySwapchain destroy = nullptr;
+  {
+    std::lock_guard lock(mutex);
+    if (chains.contains(swapchain)) destroy = &destroy_swapchain;
+    else if (newest) destroy = resolve<PFN_xrDestroySwapchain>(newest->next, newest->handle, "xrDestroySwapchain");
+  }
+  return destroy ? destroy(swapchain) : XR_ERROR_HANDLE_INVALID;
+}
+#endif
+
 XRAPI_ATTR XrResult XRAPI_CALL get_instance_proc_addr(XrInstance handle, const char* name, PFN_xrVoidFunction* function);
 
 XRAPI_ATTR XrResult XRAPI_CALL enumerate_views(XrInstance handle, XrSystemId system, XrViewConfigurationType type,
@@ -1193,6 +1277,12 @@ PFN_xrVoidFunction intercept(const Instance& instance, std::string_view name) {
   if (name == "xrDestroyInstance") return fn(&destroy_instance);
   if (name == "xrCreateSession") return fn(&create_session);
   if (name == "xrCreateSwapchain") return fn(&create_swapchain);
+#ifdef __ANDROID__
+  if (name == "xrCreateSwapchainAndroidSurfaceKHR" && instance.layer_fix) return fn(&create_android_surface);
+#endif
+#ifdef __ANDROID__
+  if (instance.layer_fix && name == "xrDestroySwapchain") return fn(&destroy_any_swapchain);
+#endif
   if (instance.destroy_chain && name == "xrDestroySwapchain") return fn(&destroy_swapchain);
   if (name == "xrGetRecommendedLayerResolutionMETA" && instance.emulates("XR_META_recommended_layer_resolution"))
     return fn(&recommended_resolution);
