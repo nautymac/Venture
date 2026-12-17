@@ -32,6 +32,11 @@ namespace {
 thread_local EGLint last_error = EGL_SUCCESS;
 std::recursive_mutex state_lock;
 bool initialized = false;
+// Android counts eglInitialize and eglTerminate calls per display and terminates
+// on the last one (AOSP frameworks/native egl_display_t::terminate, "specific to
+// Android"), so components of one app may each pair them: ExoPlayer's placeholder
+// surface terminates the display while the app's own renderer keeps drawing.
+unsigned initializations = 0;
 struct Surface {
   android::NativeWindow* window = nullptr;
   EGLint render_buffer = EGL_BACK_BUFFER;
@@ -246,6 +251,7 @@ EGLBoolean guest_eglInitialize(EGLDisplay d, EGLint* major, EGLint* minor) {
     build_extensions(d);
     initialized = true;
   }
+  ++initializations;
   if (major) *major = 1;
   if (minor) *minor = 5;
   return EGL_TRUE;
@@ -258,6 +264,8 @@ EGLint guest_eglGetError() {
 EGLBoolean guest_eglTerminate(EGLDisplay d) {
   std::lock_guard lock(state_lock);
   if (!valid_display(d, false)) return EGL_FALSE;
+  // Terminating a terminated display is allowed and does nothing (EGL 1.5, 3.2).
+  if (!initializations || --initializations) return EGL_TRUE;
   // The backing display/device is process-owned and shared with XR. Destroy
   // guest resources individually; ANGLE supplies deferred current destruction.
   for (auto c : contexts) {
