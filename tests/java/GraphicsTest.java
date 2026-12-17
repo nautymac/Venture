@@ -151,10 +151,14 @@ public final class GraphicsTest {
         (javax.microedition.khronos.egl.EGL10) javax.microedition.khronos.egl.EGLContext.getEGL();
     check(!egl10.eglGetCurrentContext().equals(javax.microedition.khronos.egl.EGL10.EGL_NO_CONTEXT)
         && egl10.eglGetCurrentContext().equals(egl10.eglGetCurrentContext()), "EGL10 current context");
+    // A second component's initialize and terminate leave the first one's objects alone.
+    check(EGL14.eglInitialize(display, null, 0, null, 0) && EGL14.eglTerminate(display), "nested initialize and terminate");
+    check(EGL14.eglMakeCurrent(display, surface, surface, es3), "context outlives another component's terminate");
     check(EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT), "unbind ES 3 context");
     check(EGL14.eglDestroyContext(display, es3), "destroy ES 3 context");
     check(EGL14.eglDestroySurface(display, surface), "destroy surface");
     check(EGL14.eglTerminate(display), "terminate guest display resources");
     check(EGL14.eglInitialize(display, null, 0, null, 0) && EGL14.eglTerminate(display), "reinitialize after probe cleanup");
+    check(EGL14.eglTerminate(display), "terminating a terminated display does nothing");
   }
 }
