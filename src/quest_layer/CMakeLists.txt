@@ -58,6 +58,11 @@ if(ANDROID)
   target_sources(venture_quest_layer_core PRIVATE android_overlay.cpp
     ${PROJECT_SOURCE_DIR}/src/runtime/xr/stats_panel.cpp)
   target_link_libraries(venture_quest_layer_core PUBLIC log EGL GLESv3 vulkan)
+  # Apart: src/runtime has an android/ folder of its own in the way of the NDK's.
+  add_library(venture_quest_surface STATIC surface_relay.cpp)
+  target_include_directories(venture_quest_surface PRIVATE ${PROJECT_SOURCE_DIR}/src)
+  target_link_libraries(venture_quest_surface PUBLIC OpenXR::headers PRIVATE android mediandk vulkan log)
+  target_link_libraries(venture_quest_layer_core PUBLIC venture_quest_surface)
   option(VENTURE_TEST_XR_FALLBACKS "Exercise Android OpenXR fallbacks on capable hardware (test builds only)" OFF)
   if(VENTURE_TEST_XR_FALLBACKS)
     target_compile_definitions(venture_quest_layer_core PRIVATE VENTURE_TEST_XR_FALLBACKS)

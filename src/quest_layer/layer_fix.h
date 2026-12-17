@@ -8,6 +8,8 @@
 #include <openxr/openxr.h>
 
 #include <cstdint>
+#include <map>
+#include <mutex>
 #include <set>
 #include <string>
 #include <vector>
@@ -27,11 +29,21 @@ public:
     kUnpremultiplied = 256, // the projection's alpha as unpremultiplied
     kProjectionFirst = 512, // the projection under the other layers
     kNoUnpremultiplied = 1024,  // no layer unpremultiplied
+    // "Video" is a quad whose pictures come through an Android Surface.
+    kNoVideo = 2048,        // the video left out
+    kNoOthers = 4096,       // the other quads left out
+    kVideoLast = 8192,      // the video over everything
+    kVideoPlain = 16384,    // the video without flags and without a chain
+    kVideoBoth = 32768,     // the left eye's video for both eyes
   };
   explicit LayerFix(std::uint32_t standard) : standard_(standard), changes_(standard) {}
 
   const XrFrameEndInfo* apply(const XrFrameEndInfo* info);
   void undo();
+  // A swapchain the game fills through an Android Surface. Layers that use it are
+  // left out until it is ready.
+  void external(XrSwapchain chain, bool ready);
+  void forget(XrSwapchain chain);
 
 private:
   void record(const XrFrameEndInfo& info);
@@ -41,6 +53,8 @@ private:
   std::uint32_t standard_, changes_;
   std::uint32_t frames_ = 0;
   std::set<std::string> seen_;
+  std::mutex mutex_;
+  std::map<XrSwapchain, bool> external_;  // ready
   XrFrameEndInfo info_{};
   std::vector<const XrCompositionLayerBaseHeader*> layers_;
   struct Link {
@@ -53,5 +67,10 @@ private:
     XrCompositionLayerFlags was;
   };
   std::vector<Flags> flags_;
+  struct Eye {
+    XrEyeVisibility* at;
+    XrEyeVisibility was;
+  };
+  std::vector<Eye> eyes_;
 };
 }  // namespace venture::quest_layer
