@@ -5,6 +5,7 @@
 #include "quest_layer/layer_fix.h"
 #include "quest_layer/records.h"
 #ifdef __ANDROID__
+#include "quest_layer/game_repairs.h"
 #include "quest_layer/surface_turn.h"
 #endif
 #ifdef __ANDROID__
@@ -488,6 +489,7 @@ XRAPI_ATTR XrResult XRAPI_CALL end_frame(XrSession session, const XrFrameEndInfo
     // Every frame: a producer that connects to the window starts with its own.
     std::lock_guard lock(instance->window_mutex);
     for (const auto& [chain, window] : instance->windows) turn_window(window);
+    if (release_kept_pictures()) records::write("shim: the pictures Photon's player keeps are given back");
   }
 #endif
   if (instance->layer_fix) instance->layer_fix->apply(info);
@@ -1714,6 +1716,7 @@ void use_activity([[maybe_unused]] void* vm, [[maybe_unused]] void* activity) {
 #ifdef __ANDROID__
   activity_vm = vm;
   activity_object = activity;
+  if (vm) keep_java_threads(static_cast<JavaVM*>(vm));
 #endif
 }
 
