@@ -107,14 +107,14 @@ TEST_CASE("Controls open the menu with the menu button and both stick clicks on 
                                                "/interaction_profiles/htc/vive_focus3_controller",
                                                "/interaction_profiles/htc/vive_cosmos_controller",
                                                "/interaction_profiles/hp/mixed_reality_controller",
-                                               "/interaction_profiles/microsoft/motion_controller", kVive};
+                                               "/interaction_profiles/microsoft/motion_controller", kVive, kPadProfilePath};
   for (const auto& p : kProfiles) {
     CAPTURE(p.path);
     const auto r = resolve(p, nullptr);
     CHECK((p.menu_path == "/input/menu/click") == menu_button.contains(p.path));
     if (!menu_button.contains(p.path)) continue;
     CHECK(r.menu.kind == Menu::Kind::direct);
-    CHECK(p.menu_label == "Left menu button");
+    CHECK(p.menu_label == (p.path == kPadProfilePath ? "Menu" : "Left menu button"));
     CHECK(one_binding("/user/hand/left/input/menu/click", p, r, true) == "/user/hand/left/input/menu/click");
     CHECK_FALSE(one_binding("/user/hand/right/input/menu/click", p, r, true));
   }
