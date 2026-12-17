@@ -6,6 +6,10 @@
 #include <cstring>
 #include <string>
 
+#ifdef __ANDROID__
+#include <jni.h>
+#endif
+
 #if defined(_WIN32)
 #define VENTURE_LAYER_EXPORT __declspec(dllexport)
 #else
@@ -16,6 +20,16 @@ extern "C" VENTURE_LAYER_EXPORT XrResult XRAPI_CALL xrNegotiateLoaderApiLayerInt
     const XrNegotiateLoaderInfo* loader, const char* layer_name, XrNegotiateApiLayerRequest* request) {
   return venture::quest_layer::negotiate(loader, layer_name, request);
 }
+
+#ifdef __ANDROID__
+// org.venture_emu.game.XrActivity: the game's activity, for instances the game
+// creates without naming one.
+extern "C" JNIEXPORT void JNICALL Java_org_venture_1emu_game_XrActivity_nativeUse(JNIEnv* env, jclass,
+                                                                                jobject activity) {
+  JavaVM* vm = nullptr;
+  if (env->GetJavaVM(&vm) == JNI_OK) venture::quest_layer::use_activity(vm, env->NewGlobalRef(activity));
+}
+#endif
 
 // Writes the newest instance's report as "lowered=0|1;emulated=a,b;refresh_fallbacks=N"
 // into buffer (NUL-terminated, truncated to size). Returns the full length.

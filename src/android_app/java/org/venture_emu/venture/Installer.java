@@ -311,6 +311,34 @@ final class Installer {
         return !target.exists() || target.delete() ? null : "Could not remove " + target + ".";
     }
 
+    /**
+     * Starts a game in Venture's game process (GameHost) from the folder the
+     * launcher prepared, in place of the one running there.
+     */
+    static String launchHere(String root, String activity) {
+        Context context = Native.appContext;
+        try {
+            android.app.ActivityManager manager =
+                    (android.app.ActivityManager) context.getSystemService(Context.ACTIVITY_SERVICE);
+            List<android.app.ActivityManager.RunningAppProcessInfo> running = manager.getRunningAppProcesses();
+            if (running != null)
+                for (android.app.ActivityManager.RunningAppProcessInfo process : running)
+                    if (process.processName.equals(context.getPackageName() + GameHost.PROCESS))
+                        android.os.Process.killProcess(process.pid);
+            Intent intent = new Intent(Intent.ACTION_MAIN)
+                    .setClassName(context, GameHost.ACTIVITY)
+                    .addCategory("com.picovr.intent.category.VR")
+                    .addCategory("org.khronos.openxr.intent.category.IMMERSIVE_HMD")
+                    .putExtra(Game.EXTRA_ROOT, root)
+                    .putExtra(Game.EXTRA_ACTIVITY, activity)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
+            context.startActivity(intent);
+            return null;
+        } catch (Exception e) {
+            return "Could not start the game: " + e;
+        }
+    }
+
     /** Starts an installed game's launch activity. */
     static String launch(String packageName, boolean onTestDisplay) {
         PackageManager packages = Native.appContext.getPackageManager();

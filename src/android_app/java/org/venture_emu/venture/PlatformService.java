@@ -30,7 +30,11 @@ public final class PlatformService extends Service {
             if (code != CALL) return super.onTransact(code, data, reply, flags);
             data.enforceInterface(DESCRIPTOR);
             String request = data.readString();
-            String answer = handle(Binder.getCallingUid(), request);
+            int uid = Binder.getCallingUid();
+            // A game in Venture's own game process shares its user ID and says
+            // which one it is; the core answers only for games it started.
+            String answer = uid == android.os.Process.myUid()
+                    ? own(request, data.dataAvail() > 0 ? data.readString() : null) : handle(uid, request);
             reply.writeNoException();
             reply.writeString(answer);
             return true;
@@ -46,6 +50,17 @@ public final class PlatformService extends Service {
     @Override
     public IBinder onBind(Intent intent) {
         return binder;
+    }
+
+    private static String own(String request, String name) {
+        if (request == null || name == null) return REFUSED;
+        long identity = Binder.clearCallingIdentity();
+        try {
+            String answer = Native.platformRequest(name, request);
+            return answer != null ? answer : REFUSED;
+        } finally {
+            Binder.restoreCallingIdentity(identity);
+        }
     }
 
     private String handle(int uid, String request) {

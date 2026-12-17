@@ -27,6 +27,10 @@ std::span<const Extension> emulated_extensions();
 
 XrResult negotiate(const XrNegotiateLoaderInfo* loader, const char* layer_name, XrNegotiateApiLayerRequest* request);
 
+// The JavaVM and the game's activity (a global reference) for instances the
+// game creates without XrInstanceCreateInfoAndroidKHR. Android only.
+void use_activity(void* vm, void* activity);
+
 // What the layer did for one instance, for the headset check and the tests.
 struct Report {
   bool lowered = false;           // created at 1.0 for a 1.1 application

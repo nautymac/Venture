@@ -149,6 +149,8 @@ final class PlatformBroker {
         try {
             data.writeInterfaceToken(DESCRIPTOR);
             data.writeString(request);
+            // Read only for a game in Venture's own game process (GameHost).
+            data.writeString(context.getPackageName());
             if (!service.transact(CALL, data, reply, 0)) return UNAVAILABLE;
             reply.readException();
             String answer = reply.readString();
