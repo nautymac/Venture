@@ -64,7 +64,6 @@
         android:appComponentFactory="org.venture_emu.venture.GameHost"
         android:largeHeap="true"
         android:allowBackup="false"
-        android:debuggable="true"
         android:requestLegacyExternalStorage="true"
         android:extractNativeLibs="false"
         android:hardwareAccelerated="true"

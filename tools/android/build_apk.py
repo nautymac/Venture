@@ -6,7 +6,7 @@ command-line build tools only (no Gradle, no Android Studio).
                --manifest FILE --res DIR --java DIR [--java DIR ...]
                --lib FILE [--lib FILE ...] [--asset DEST=FILE ...]
                --min-sdk N --target-sdk N --version NAME --out FILE.apk
-               [--keystore FILE] [--work DIR]
+               [--keystore FILE] [--debuggable] [--work DIR]
 
 Steps: aapt2 compiles and links the resources and manifest (and writes R.java),
 javac compiles the Java sources against android.jar, d8 dexes them with the
@@ -124,6 +124,8 @@ def main() -> None:
     parser.add_argument("--version", required=True)
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--keystore")
+    parser.add_argument("--debuggable", action="store_true",
+                        help="a development build: adb may attach to it and read its files (run-as)")
     parser.add_argument("--work", type=Path)
     args = parser.parse_args()
 
@@ -210,7 +212,7 @@ def main() -> None:
     run([exe(tools, "aapt2"), "link", "-o", linked, "-I", args.android_jar, "--manifest", args.manifest,
          "--java", work / "gen", "--min-sdk-version", args.min_sdk, "--target-sdk-version", args.target_sdk,
          "--version-code", str(version_code(args.version)), "--version-name", args.version,
-         "-A", work / "assets", "--auto-add-overlay", flat])
+         "-A", work / "assets", "--auto-add-overlay", flat] + (["--debug-mode"] if args.debuggable else []))
 
     # The app's classes and R.
     dex([str(p) for p in (work / "gen").rglob("*.java")] + java_files(args.java), "app", work / "dex",

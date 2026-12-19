@@ -118,6 +118,12 @@ list(APPEND venture_a32_assets
   --asset licenses/gnu-runtime/COPYING3=${venture_legacy_notices}/COPYING3
   --asset game/lib/armeabi-v7a/platform_alias.so=${venture_a32_dir}/bin/libventure_platform_alias.so)
 
+# A development APK, which adb can attach to. Releases leave this off.
+option(VENTURE_ANDROID_DEBUGGABLE "Build the Venture APK debuggable" OFF)
+set(venture_apk_debuggable)
+if(VENTURE_ANDROID_DEBUGGABLE)
+  set(venture_apk_debuggable --debuggable)
+endif()
 set(venture_apk ${CMAKE_BINARY_DIR}/apk/venture-${PROJECT_VERSION}-android-arm64.apk)
 add_custom_command(OUTPUT ${venture_apk}
   COMMAND Python3::Interpreter ${PROJECT_SOURCE_DIR}/tools/android/build_apk.py
@@ -148,6 +154,7 @@ add_custom_command(OUTPUT ${venture_apk}
     --target-sdk ${VENTURE_ANDROID_TARGET_SDK}
     --version ${PROJECT_VERSION}
     --work ${CMAKE_CURRENT_BINARY_DIR}/apk-work
+    ${venture_apk_debuggable}
     --out ${venture_apk}
   DEPENDS venture venture_quest_layer venture_platform_loader venture_vrapi venture_vrintegration venture_openxr_loader
     ${venture_audit_target} ${venture_audit_java}
