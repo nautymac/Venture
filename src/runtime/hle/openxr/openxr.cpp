@@ -1630,6 +1630,7 @@ XrResult xrEndFrame(XrSession handle, const XrFrameEndInfo *info) {
     return XR_ERROR_VALIDATION_FAILURE;
   if (state().reconnect.phase == ResumePhase::waiting) return XR_ERROR_SESSION_NOT_RUNNING;
   if (!state().retired_spaces.empty()) destroy_retired_spaces(info);
+  controls::frame_quads(*info);
   {
     auto& probe = space_probe();
     if (recenter_frames.load(std::memory_order_relaxed) >= 0) {

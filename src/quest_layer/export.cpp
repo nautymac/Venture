@@ -1,7 +1,9 @@
 // The layer library's exports: the loader's negotiation entry point, and the
 // report the headset check and the tests read.
-#include "quest_layer/hand_input.h"
 #include "quest_layer/layer.h"
+#ifdef __ANDROID__
+#include "quest_layer/hand_input.h"
+#endif
 
 #include <algorithm>
 #include <cstring>

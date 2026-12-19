@@ -48,6 +48,8 @@ bool shown(Feature feature, const HostFeatures& host) {
     case Feature::texture_compression:
     case Feature::translated_code:
     case Feature::save_transfer:
+    case Feature::pad_touch:
+    case Feature::parallel_eyes:
       return host.runtime;
     case Feature::game_data_folders:
       // The saves Venture's runtime keeps for the game, in a file manager.

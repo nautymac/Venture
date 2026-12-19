@@ -127,6 +127,7 @@ TEST_CASE("Every controller's default inputs reach a VrApi game as the Quest inp
   ScopedControls defaults("");
   REQUIRE(venture::xr::host_dpad());
   for (const auto& p : kProfiles) {
+    if (venture::controls::is_layer_only(p.path)) continue;  // no host has them: the hands and a gamepad are Venture's own
     CAPTURE(p.path);
     VrApiGame game(std::string(p.path).c_str());
     for (int hand = 0; hand < 2; ++hand)
@@ -623,6 +624,7 @@ TEST_CASE("An OpenXR game that also binds both stick clicks gets its Quest menu 
   venture::test::ScopedMenuMode automatic("");
   ScopedControls defaults("");
   for (const auto& p : kProfiles) {
+    if (venture::controls::is_layer_only(p.path)) continue;  // no host has them: the hands and a gamepad are Venture's own
     CAPTURE(p.path);
     ventureMockXrSetProfile(std::string(p.path).c_str());
     venture::test::XrImageFixture interop;

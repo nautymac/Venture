@@ -218,6 +218,12 @@ struct Settings {
   // (quest_layer/hand_input.h): "eyes" (they point where the player looks),
   // "hands" (where the hand points) or "off"; empty is automatic.
   std::string hand_control;
+  // A gamepad as the game's Touch controllers, pointing where the player looks
+  // (runtime/xr/pad_touch.h), instead of the Android gamepad a game may know.
+  bool pad_touch = false;
+  // Both eyes parallel for the game, on a headset whose displays turn apart
+  // (runtime/xr/parallel_eyes.h).
+  bool parallel_eyes = false;
   // The headset and controllers games are told they run on (the Controls page,
   // and a game's own over it): a DeviceIdentity name ("quest2") and a Touch
   // controller ("touch", "touch_pro", "touch_plus"); empty is automatic. Where

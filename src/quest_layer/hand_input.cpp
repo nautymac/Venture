@@ -86,14 +86,6 @@ void set_pad(const PadState& state) {
   pad_state = state;
 }
 
-XrPosef point_from_shoulder(const XrPosef& head, const XrVector3f& hand, bool left) {
-  // The head's turn about the vertical, the shoulders below and behind it.
-  const float yaw = yaw_of(head);
-  const XrQuaternionf turn{0, std::sin(yaw / 2), 0, std::cos(yaw / 2)};
-  const auto shoulder = add(head.position, xr::rotate(turn, {left ? -0.16f : 0.16f, -0.2f, 0.08f}));
-  return {look(sub(hand, shoulder)), hand};
-}
-
 template <class F>
 void HandInput::find(F& function, const char* name) {
   PFN_xrVoidFunction found = nullptr;

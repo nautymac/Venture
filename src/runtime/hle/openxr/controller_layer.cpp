@@ -5,10 +5,14 @@
 #include "core/xr_call_trace.h"
 #include "xr/bindings.h"
 #include "xr/clock.h"
+#include "xr/eye_gaze.h"
+#include "xr/gamepads.h"
 #include "xr/grip_toggle.h"
 #include "xr/haptic_output.h"
 #include "xr/haptic_sequence.h"
+#include "xr/math.h"
 #include "xr/menu_chord.h"
+#include "xr/pad_touch.h"
 #include "xr/system_keyboard.h"
 #include <algorithm>
 #include <cmath>
@@ -196,7 +200,32 @@ struct ActionSpace {
   XrSpace own{};  // on the game's own host action
 };
 
+// A gamepad as the Touch controllers (xr/pad_touch.h), where the player chose it
+// (VENTURE_GAMEPAD=touch): from the pad's first press until it is unplugged, or a
+// press on the headset's own controllers finds it left alone.
+struct PadTouch {
+  bool held = false;
+  XrSession session{};       // the host session of the two spaces
+  XrSpace local{}, view{};
+  XrTime used = 0;
+  std::array<std::array<InputState, input_count>, 2> last{};  // for the times of change
+  XrVector3f gaze{0, 0, -1};  // smoothed, in local
+  bool gazed = false;
+  float reach = 1.5f;         // to the last panel looked at; metres
+  // What each controller points at, in local: what was looked at as a button
+  // went down stays while it is held, so that a slider follows the eyes.
+  std::array<XrVector3f, 2> target{{{0, 0, -1.5f}, {0, 0, -1.5f}}};
+  std::array<bool, 2> holding{}, latched{};
+  struct Quad {
+    XrSpace space;
+    XrPosef pose;
+    XrExtent2Df size;
+  };
+  std::vector<Quad> quads;  // the last frame's flat pictures
+};
+
 struct Layer {
+  PadTouch pad;
   XrActionSet set{};
   std::array<XrAction, input_count> host{};
   std::array<XrPath, 2> hands{};
@@ -397,6 +426,7 @@ void build_plans() {
 const Plan& plan_for(int hand) {
   build_plans();
   auto& L = layer();
+  if (L.pad.held) return L.quest;  // the game's own Touch bindings
   const auto it = L.plans.find(L.profiles[std::size_t(hand)]);
   return it == L.plans.end() ? L.quest : it->second;
 }
@@ -781,6 +811,139 @@ void shape_inputs(XrTime now) {
     }
   }
 }
+// ---- A gamepad as the controllers ---------------------------------------------------
+bool pad_wanted() {
+  static const bool wanted = [] {
+    const char* value = venture::environment::getenv("VENTURE_GAMEPAD");
+    return value && std::string_view(value) == "touch";
+  }();
+  return wanted;
+}
+// The head's and the room's spaces of the host session.
+bool head_spaces(XrSession session) {
+  auto& P = layer().pad;
+  if (P.session == session && P.local && P.view) return true;
+  P.session = session;
+  P.local = P.view = {};
+  XrReferenceSpaceCreateInfo ci{XR_TYPE_REFERENCE_SPACE_CREATE_INFO, nullptr, XR_REFERENCE_SPACE_TYPE_LOCAL, {{0, 0, 0, 1}, {}}};
+  if (XR_FAILED(::xrCreateReferenceSpace(session, &ci, &P.local))) P.local = {};
+  ci.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_VIEW;
+  if (XR_FAILED(::xrCreateReferenceSpace(session, &ci, &P.view))) P.view = {};
+  return P.local && P.view;
+}
+bool placed(XrSpace space, XrSpace base, XrTime time, XrPosef& out) {
+  constexpr XrSpaceLocationFlags valid = XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
+  XrSpaceLocation at{XR_TYPE_SPACE_LOCATION};
+  if (!space || !base || XR_FAILED(::xrLocateSpace(space, base, time, &at)) || (at.locationFlags & valid) != valid) return false;
+  auto flags = at.locationFlags;
+  sanitize(flags, at.pose);
+  if ((flags & valid) != valid) return false;
+  out = at.pose;
+  return true;
+}
+void pad_sync(XrSession guest, XrSession session, XrTime now) {
+  namespace pad = venture::xr::pad_touch;
+  auto& L = layer();
+  auto& P = L.pad;
+  if (!pad_wanted()) return;
+  venture::xr::gamepads::State state;
+  const bool connected = venture::xr::gamepads::combined(state);
+  if (connected && pad::in_use(state)) P.used = now;
+  // Before the pad's own values go in: a press on the headset's controllers.
+  bool pressed = false;
+  for (const auto& hand : L.inputs)
+    for (const auto input : {trigger_press, squeeze_press, primary, secondary})
+      pressed |= hand[input].active && hand[input].value > 0.5f;
+  bool held = P.held;
+  if (!held && P.used == now && now && head_spaces(session)) held = true;
+  if (held && (!connected || (pressed && now - P.used > 5'000'000'000))) held = false;
+  if (held != P.held) {
+    P.held = held;
+    P.last = {};
+    P.holding = P.latched = {};
+    if (held) log::info("xr", "A gamepad is the game's controllers; they point where the player looks");
+    else log::info("xr", "The gamepad is put down; the headset's own controllers are back");
+    queue_event(XrEventDataInteractionProfileChanged{XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED, nullptr, guest});
+  }
+  if (!held) return;
+
+  const auto resolved = venture::xr::resolved_controls(venture::controls::kPadProfilePath);
+  const auto touch = pad::touch(state, resolved ? *resolved : venture::controls::resolve(
+      *venture::controls::find_profile(venture::controls::kPadProfilePath), nullptr));
+  for (int hand = 0; hand < 2; ++hand) {
+    const auto& t = touch[std::size_t(hand)];
+    std::array<InputState, input_count> in{};
+    const auto set = [&](Input input, float value) { in[input] = {true, value, {}, 0}; };
+    set(trigger, t.trigger);
+    set(trigger_press, t.trigger > 0.5f);
+    set(trigger_touch, t.trigger > 0.05f);
+    set(squeeze, t.grip);
+    set(squeeze_press, t.grip > 0.5f);
+    in[stick] = {true, 0, t.stick, 0};
+    set(stick_click, t.stick_click);
+    set(stick_touch, t.stick_click > 0.5f || t.stick.x != 0 || t.stick.y != 0);
+    set(primary, t.primary);
+    set(primary_touch, t.primary);
+    set(secondary, t.secondary);
+    set(secondary_touch, t.secondary);
+    set(thumbrest_touch, t.thumbrest);
+    if (hand == 0) set(menu, t.menu);
+    for (const auto pose : {grip_pose, aim_pose, palm_pose}) in[pose].active = true;
+    // A value keeps the time it last changed.
+    auto& last = P.last[std::size_t(hand)];
+    for (int i = 0; i < input_count; ++i) {
+      auto& one = in[std::size_t(i)];
+      const auto& was = last[std::size_t(i)];
+      one.changed = !was.active || was.value != one.value || was.vector.x != one.vector.x || was.vector.y != one.vector.y
+                        ? now : was.changed;
+    }
+    last = in;
+    L.inputs[std::size_t(hand)] = in;
+  }
+
+  // Where the player looks: the eyes where the host tracks them, else the head.
+  XrPosef head;
+  if (!placed(P.view, P.local, now, head)) return;
+  auto way = rotate(head.orientation, {0, 0, -1});
+  if (const auto eyes = venture::xr::eye_gaze::direction(now)) {
+    way = rotate(head.orientation, *eyes);
+    const float size = length(way);
+    if (size > 1e-5f) way = {way.x / size, way.y / size, way.z / size};
+    // Still while the eyes rest on something, at once when they leave it.
+    const float same = std::clamp(way.x * P.gaze.x + way.y * P.gaze.y + way.z * P.gaze.z, -1.f, 1.f);
+    const float apart = std::acos(same);
+    const float follow = !P.gazed || apart > 0.05f ? 1.f : 0.08f + 12.f * apart;
+    way = {P.gaze.x + (way.x - P.gaze.x) * follow, P.gaze.y + (way.y - P.gaze.y) * follow, P.gaze.z + (way.z - P.gaze.z) * follow};
+    if (const float size = length(way); size > 1e-5f) way = {way.x / size, way.y / size, way.z / size};
+    P.gazed = true;
+  } else {
+    P.gazed = false;
+  }
+  P.gaze = way;
+  std::vector<pad::Panel> panels;
+  for (const auto& quad : P.quads)
+    if (XrPosef space; placed(located_space(quad.space), P.local, now, space)) panels.push_back({compose(space, quad.pose), quad.size});
+  P.reach = pad::reach(head.position, way, panels, P.reach);
+  const XrVector3f looked{head.position.x + way.x * P.reach, head.position.y + way.y * P.reach, head.position.z + way.z * P.reach};
+  for (int hand = 0; hand < 2; ++hand) {
+    const auto& t = touch[std::size_t(hand)];
+    const bool holding = t.trigger > 0.2f || t.grip > 0.5f || t.primary > 0.5f;
+    auto& target = P.target[std::size_t(hand)];
+    if (holding && !P.holding[std::size_t(hand)]) P.latched[std::size_t(hand)] = true;
+    // Held through the frame it is let go in: what was pressed is released where it was pressed.
+    if (!holding && !P.holding[std::size_t(hand)]) P.latched[std::size_t(hand)] = false;
+    if (P.latched[std::size_t(hand)]) {
+      // The eyes clearly moved on: it follows them.
+      const XrVector3f to{target.x - head.position.x, target.y - head.position.y, target.z - head.position.z};
+      const float size = length(to);
+      if (size < 1e-5f || std::acos(std::clamp((to.x * way.x + to.y * way.y + to.z * way.z) / size, -1.f, 1.f)) > 0.07f)
+        P.latched[std::size_t(hand)] = false;
+    }
+    if (!P.latched[std::size_t(hand)]) target = looked;
+    P.holding[std::size_t(hand)] = holding;
+  }
+}
+
 // OpenXR's combination of several bound inputs: a boolean is pressed by any, a
 // float takes the largest magnitude, a vector the longest, a pose any live one.
 struct Combined {
@@ -1097,8 +1260,65 @@ void destroy_space(XrSpace space) {
   }
 }
 void profiles_changed() { layer().profiles_stale = true; }
+bool pad_locate(XrSpace space, XrSpace base, XrTime time, XrSpaceLocation* out) {
+  namespace pad = venture::xr::pad_touch;
+  auto& L = layer();
+  auto& P = L.pad;
+  if (!P.held || !out) return false;
+  const auto it = L.spaces.find(space);
+  if (it == L.spaces.end()) return false;
+  const auto& entry = it->second;
+  const auto action = L.actions.find(entry.action);
+  if (action == L.actions.end()) return false;
+  const auto qi = action->second->value_index(entry.subaction);
+  if (qi >= action->second->values.size() || !action->second->values[qi].active) return false;
+  const auto sources = L.quest.sources.find(entry.action);
+  if (sources == L.quest.sources.end() || L.quest.covered.contains(entry.action)) return false;
+  const int only = hand_of(entry.subaction);
+  for (int hand = 0; hand < 2; ++hand) {
+    if (only == -2 || (only >= 0 && only != hand)) continue;
+    for (const auto& source : sources->second) {
+      if (source.hand != hand || kInputs[source.input].type != kPose) continue;
+      XrPosef head, origin;
+      if (!placed(P.view, P.local, time, head) || !placed(P.local, located_space(base), time, origin)) {
+        out->locationFlags = 0;
+        return true;
+      }
+      const auto poses = pad::poses(pad::rest(head, hand == 0), P.target[std::size_t(hand)], hand == 0);
+      const auto in_space = venture::xr::offset_pose(venture::controls::kPadProfilePath, hand, entry.pose);
+      out->pose = compose(origin, compose(source.input == aim_pose ? poses.aim : poses.grip, in_space));
+      out->locationFlags = XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT |
+                           XR_SPACE_LOCATION_POSITION_TRACKED_BIT | XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT;
+      for (auto* next = static_cast<XrBaseOutStructure*>(out->next); next; next = next->next)
+        if (next->type == XR_TYPE_SPACE_VELOCITY) {
+          auto* velocity = reinterpret_cast<XrSpaceVelocity*>(next);
+          velocity->velocityFlags = XR_SPACE_VELOCITY_LINEAR_VALID_BIT | XR_SPACE_VELOCITY_ANGULAR_VALID_BIT;
+          velocity->linearVelocity = velocity->angularVelocity = {};
+        }
+      return true;
+    }
+  }
+  return false;
+}
+void frame_quads(const XrFrameEndInfo& info) {
+  if (!pad_wanted()) return;
+  auto& quads = layer().pad.quads;
+  quads.clear();
+  for (std::uint32_t i = 0; info.layers && i < info.layerCount && quads.size() < 8; ++i) {
+    if (!info.layers[i] || info.layers[i]->type != XR_TYPE_COMPOSITION_LAYER_QUAD) continue;
+    const auto& quad = *reinterpret_cast<const XrCompositionLayerQuad*>(info.layers[i]);
+    // The right eye's picture is where the left eye's is; a cursor is no panel.
+    if (quad.eyeVisibility == XR_EYE_VISIBILITY_RIGHT || quad.size.width < 0.15f || quad.size.height < 0.1f) continue;
+    quads.push_back({quad.space, quad.pose, quad.size});
+  }
+}
+bool head_pose(XrSpace base, XrTime time, XrPosef& out) {
+  const auto session = venture::xr::session().handle;
+  return session && head_spaces(session) && placed(layer().pad.view, located_space(base), time, out);
+}
 bool controller_held(int hand) {
   if (hand < 0 || hand > 1) return false;
+  if (layer().pad.held) return true;
   const auto path = layer().profiles[std::size_t(hand)];
   if (!path) return false;
   const std::string name(name_of(path));
@@ -1115,6 +1335,10 @@ void invalidate_session_spaces() {
   L.inputs = {};
   L.profiles = {};
   L.profiles_stale = true;
+  // Its spaces went with the host session.
+  L.pad.session = {};
+  L.pad.local = L.pad.view = {};
+  L.pad.quads.clear();
 }
 void reset_session(XrSession session) {
   auto& L = layer();
@@ -1137,6 +1361,10 @@ void reset_session(XrSession session) {
   L.inputs = {};
   L.profiles = {};
   L.profiles_stale = true;
+  // Its spaces went with the host session.
+  L.pad.session = {};
+  L.pad.local = L.pad.view = {};
+  L.pad.quads.clear();
 }
 XrResult destroy_instance() {
   auto& L = layer();
@@ -1448,6 +1676,7 @@ XrResult xrSyncActions(XrSession session, const XrActionsSyncInfo* info) {
       host_priorities.actionSetPriorities = overrides.data();
       copy.next = &host_priorities;
     }
+    const auto guest_session = session;
     session = host_session(session);
     const auto result = host_sets.empty() ? XR_SUCCESS : venture::xr::sync_with_menu_chord(session, &copy);
     if (XR_FAILED(result)) return result;
@@ -1463,6 +1692,7 @@ XrResult xrSyncActions(XrSession session, const XrActionsSyncInfo* info) {
       read_inputs(session);
       split_pads();
       shape_inputs(now);
+      pad_sync(guest_session, session, now);
     }
     else L.inputs = {};
     if (venture::xr::keyboard::shown()) [[unlikely]] {
@@ -1566,6 +1796,11 @@ XrResult xrGetCurrentInteractionProfile(XrSession handle, XrPath path, XrInterac
   std::lock_guard lock(state().mutex);
   if (!valid_handle(handle, "XrSession")) return XR_ERROR_HANDLE_INVALID;
   if (XR_FAILED(validate_struct(out, XR_TYPE_INTERACTION_PROFILE_STATE))) return XR_ERROR_VALIDATION_FAILURE;
+  // A gamepad as the controllers: the Touch controller the game binds first.
+  if (auto& L = layer(); L.pad.held && hand_of(path) >= 0) {
+    build_plans();
+    if (L.quest.reported) return out->interactionProfile = L.quest.reported, XR_SUCCESS;
+  }
   const auto result = ::xrGetCurrentInteractionProfile(host_session(handle), path, out);
   if (XR_SUCCEEDED(result) && out->interactionProfile) {
     build_plans();

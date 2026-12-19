@@ -1,9 +1,13 @@
 #include "xr/gamepads.h"
+#include "common/environment.h"
 #include "common/log.h"
 #include "java/jvm.h"
 #include <SDL3/SDL.h>
 #include <jni.h>
 #include <algorithm>
+#include <atomic>
+#include <cstdlib>
+#include <string_view>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
@@ -234,6 +238,8 @@ void poll(Host& h, std::vector<std::int32_t>& out) {
 }  // namespace
 
 namespace {
+// The pads are the game's Touch controllers (combined()), not its Android gamepads.
+std::atomic<bool> as_controllers{false};
 // Records other input sources post (post()), delivered with the pads' own.
 struct Posted {
   std::mutex mutex;
@@ -282,11 +288,87 @@ std::vector<std::int32_t> wait() {
       std::lock_guard lock(h.mutex);
       poll(h, out);
     }
+    // The pads are the game's Touch controllers (combined()).
+    if (as_controllers.load(std::memory_order_relaxed)) out.clear();
     take_posted(out);
     if (!out.empty() || steady_clock::now() >= until) return out;
     // Input every 4 ms (250 Hz) while a pad is connected; hotplug checks otherwise.
     nap(!ready ? milliseconds(1000) : h.open.empty() ? milliseconds(250) : milliseconds(4));
   }
+}
+
+namespace {
+// VENTURE_TEST_PAD="8:rt:0.3,12:a:0.2": seconds after the first read, a button
+// (a b x y start back lb rb ls rs lt rt) and how long it is held. For runs
+// without a pad at hand; nothing without the variable.
+struct Scripted {
+  double at, length;
+  std::uint32_t buttons;
+  int trigger;  // 0 left, 1 right, -1 none
+};
+bool scripted(State& out) {
+  static const std::vector<Scripted> script = [] {
+    std::vector<Scripted> list;
+    const char* text = venture::environment::getenv("VENTURE_TEST_PAD");
+    static constexpr std::pair<std::string_view, Button> kNames[]{
+        {"a", south}, {"b", east}, {"x", west}, {"y", north}, {"start", start}, {"back", back},
+        {"lb", left_shoulder}, {"rb", right_shoulder}, {"ls", left_stick}, {"rs", right_stick}};
+    for (std::string_view rest = text ? text : ""; !rest.empty();) {
+      const auto item = rest.substr(0, rest.find(','));
+      rest.remove_prefix(std::min(rest.size(), item.size() + 1));
+      const auto first = item.find(':'), second = item.find(':', first + 1);
+      if (first == item.npos || second == item.npos) continue;
+      Scripted one{std::atof(std::string(item.substr(0, first)).c_str()),
+                   std::atof(std::string(item.substr(second + 1)).c_str()), 0, -1};
+      const auto name = item.substr(first + 1, second - first - 1);
+      if (name == "lt") one.trigger = 0;
+      else if (name == "rt") one.trigger = 1;
+      for (const auto& [known, button] : kNames)
+        if (name == known) one.buttons = 1u << button;
+      list.push_back(one);
+    }
+    return list;
+  }();
+  if (script.empty()) return false;
+  static const auto began = std::chrono::steady_clock::now();
+  const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
+  for (const auto& one : script)
+    if (t >= one.at && t < one.at + one.length) {
+      out.buttons |= one.buttons;
+      if (one.trigger >= 0) out.axes[std::size_t(4 + one.trigger)] = 32767;
+    }
+  return true;
+}
+}  // namespace
+
+bool combined(State& out) {
+  using namespace std::chrono;
+  out = {};
+  as_controllers.store(true, std::memory_order_relaxed);
+  auto& h = host();
+  bool any = false;
+  {
+    std::lock_guard lock(h.mutex);
+    if (open_host(h)) {
+      // Pads come and go a few times a second; their state every time.
+      static steady_clock::time_point next{};
+      if (const auto now = steady_clock::now(); now >= next) {
+        std::vector<std::int32_t> unread;
+        poll(h, unread);
+        next = now + milliseconds(250);
+      } else {
+        SDL_UpdateGamepads();
+      }
+      for (const auto& [id, pad] : h.open) {
+        const auto one = read(pad);
+        out.buttons |= one.buttons;
+        for (std::size_t axis = 0; axis < out.axes.size(); ++axis)
+          if (std::abs(int(one.axes[axis])) > std::abs(int(out.axes[axis]))) out.axes[axis] = one.axes[axis];
+        any = true;
+      }
+    }
+  }
+  return scripted(out) || any;
 }
 
 bool rumble(std::int32_t id, std::uint16_t low, std::uint16_t high, std::uint32_t milliseconds) {

@@ -61,6 +61,8 @@ enum class Feature {
   import_folder,       // Import > Choose folder
   install_location,    // the drive or folder a new game goes to
   hand_control,        // free hands as the game's controllers (games as device apps)
+  pad_touch,           // a gamepad as the game's Touch controllers (Venture's runtime)
+  parallel_eyes,       // both eyes parallel for the game (Venture's runtime)
   android_identity,    // whether a game's Android reports the emulated headset (games as device apps)
 };
 bool shown(Feature feature, const HostFeatures& host);

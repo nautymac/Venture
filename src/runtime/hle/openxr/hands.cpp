@@ -238,8 +238,14 @@ XrResult xrLocateHandJointsEXT(XrHandTrackerEXT tracker, const XrHandJointsLocat
       } else if (auto scaled = hand_scale(hand->second.left, copy, velocities, *scale);
                  XR_FAILED(scaled)) return scaled;
     }
-    if (aim)
+    if (aim) {
       hand_aim(copy, hand->second.pinching, *aim);
+      // From the shoulder through the hand, as a Quest's: the wrist's own turn
+      // swings the ray about with every small move of the hand.
+      if (XrPosef head; (aim->status & XR_HAND_TRACKING_AIM_VALID_BIT_FB) &&
+                        controls::head_pose(info->baseSpace, info->time, head))
+        aim->aimPose = venture::xr::point_from_shoulder(head, aim->aimPose.position, hand->second.left);
+    }
     if (capsules)
       hand_capsules(copy, *capsules);
     if (source) {

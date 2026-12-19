@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-#include "quest_layer/parallel_eyes.h"
+#include "xr/parallel_eyes.h"
 
 #include "xr/math.h"
 
 #include <algorithm>
 #include <cmath>
 
-namespace venture::quest_layer {
+namespace venture::xr {
 namespace {
 // Of the display's height, how far out to the sides the new view keeps all of it:
 // the outermost corners lie behind the lens's round edge.
@@ -16,7 +16,7 @@ XrFovf turned(const XrFovf& fov, const XrQuaternionf& by) {
   const float left = std::tan(fov.angleLeft), right = std::tan(fov.angleRight), up = std::tan(fov.angleUp),
               down = std::tan(fov.angleDown);
   const auto seen = [&](float x, float y) {
-    const auto v = xr::rotate(by, {x, y, -1});
+    const auto v = rotate(by, {x, y, -1});
     const float depth = std::max(-v.z, 0.1f);
     return XrVector2f{v.x / depth, v.y / depth};
   };
@@ -41,9 +41,9 @@ bool parallel_eyes(XrView (&views)[2]) {
   middle = {middle.x / size, middle.y / size, middle.z / size, middle.w / size};
   const XrQuaternionf back{-middle.x, -middle.y, -middle.z, middle.w};
   for (auto& view : views) {
-    view.fov = turned(view.fov, xr::multiply(back, view.pose.orientation));
+    view.fov = turned(view.fov, multiply(back, view.pose.orientation));
     view.pose.orientation = middle;
   }
   return true;
 }
-}  // namespace venture::quest_layer
+}  // namespace venture::xr
