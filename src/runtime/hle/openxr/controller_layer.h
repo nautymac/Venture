@@ -32,6 +32,14 @@ XrSpace located_space(XrSpace space);
 void destroy_space(XrSpace space);
 // The host reported an interaction profile change.
 void profiles_changed();
+// A gamepad as the game's Touch controllers (xr/pad_touch.h, VENTURE_GAMEPAD=touch):
+// where one of them is, for a guest action space bound to its pose. False where
+// the host's own answer stands. Called with state().mutex held, as the rest.
+bool pad_locate(XrSpace space, XrSpace base, XrTime time, XrSpaceLocation* out);
+// The game's layers of a frame: the flat ones are what the pad's rays reach to.
+void frame_quads(const XrFrameEndInfo& info);
+// The head in a guest space, for a hand's aim from its shoulder (hands.cpp).
+bool head_pose(XrSpace base, XrTime time, XrPosef& out);
 // The host reports a controller, not tracked hands, as this hand's device (0
 // left, 1 right) at the last profile refresh. Called with state().mutex held.
 bool controller_held(int hand);

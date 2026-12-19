@@ -3283,6 +3283,23 @@ void App::draw_settings() {
     });
     divider();
   }
+  if (shows(Feature::parallel_eyes)) {
+    // A headset whose displays turn away from each other (a PICO's): games made
+    // for a Quest's parallel ones may show each eye its picture a little off.
+    // i18n: Choices for "Eyes": as the headset reports its displays, or both looking straight ahead.
+    const char* eyes[] = {tr("As the headset"), tr("Parallel")};
+    int eye = settings_.parallel_eyes ? 1 : 0;
+    float ew = s(180);
+    // i18n: Settings row: how the two eyes' views are given to a game.
+    setting_row(tr("Eyes"), "", ew, s(38), [&] {
+      if (dropdown("parallel-eyes", "", eyes, 2, &eye, ew))
+        action([this, eye] {
+          settings_.parallel_eyes = eye == 1;
+          save_settings();
+        });
+    });
+    divider();
+  }
   if (shows(Feature::passthrough)) {
     // Automatic picks what the VR runtime or headset offers; Color key is the
     // user's choice for a streaming tool that keys a color (never automatic).
@@ -6439,7 +6456,10 @@ void App::draw_controller_picker(ControlsEdit& e, float width, const controls::C
     smooth_scroll();
     for (int i = 0; i < int(std::size(kProfiles)); ++i) {
       if (!profile_matches(kProfiles[i], controls_search_)) continue;
-      if (controls::is_layer_only(kProfiles[i].path) && !shows(Feature::hand_control)) continue;
+      // The hands where a headset plays with them; the gamepad there and with Venture's runtime.
+      if (controls::is_layer_only(kProfiles[i].path) && !shows(Feature::hand_control) &&
+          !(kProfiles[i].path == controls::kPadProfilePath && shows(Feature::pad_touch)))
+        continue;
       ++shown;
       ImGui::PushID(i);
       const ImVec2 row = ImGui::GetCursorScreenPos();
@@ -6605,6 +6625,30 @@ void App::draw_controls() {
             if (controls::is_hands(kProfiles[i].path) && i != controls_.profile)
               open_controls(controls_, i, settings_.controls);
         }
+        action([&] { settings_.save(data_); });
+      }
+    });
+    ImGui::EndChild();
+    ImGui::SetCursorPosX(from);
+    gap(8);
+  }
+  if (shows(Feature::pad_touch)) {
+    // A pad plugged into the PC: the gamepad a game may know as Android's, or the
+    // two Touch controllers every Quest game knows, pointing where the player
+    // looks. Which button is which is in the editor, as "Eyes and gamepad".
+    // i18n: Controls page: what a gamepad is to a game.
+    const char* ways[]{tr("Gamepad"), tr("Touch controllers")};
+    int way = settings_.pad_touch ? 1 : 0;
+    const float from = ImGui::GetCursorPosX();
+    ImGui::BeginChild("##pad-touch", {w, s(62)}, 0, ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar);
+    // i18n: Controls page row: whether a gamepad plays games as itself or as the Quest's controllers.
+    setting_row(tr("A gamepad plays as"), "", s(420), s(38), [&] {
+      if (segmented("pad-touch", ways, 2, &way, s(420), 38)) {
+        settings_.pad_touch = way == 1;
+        if (way)
+          for (int i = 0; i < int(std::size(kProfiles)); ++i)
+            if (kProfiles[i].path == controls::kPadProfilePath && i != controls_.profile)
+              open_controls(controls_, i, settings_.controls);
         action([&] { settings_.save(data_); });
       }
     });

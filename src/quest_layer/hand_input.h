@@ -26,9 +26,12 @@
 #include <string_view>
 #include <vector>
 
+namespace venture::xr {
+// xr/hands.h, which needs more of OpenXR's platform than this header's users have.
+XrPosef point_from_shoulder(const XrPosef& head, const XrVector3f& hand, bool left);
+}  // namespace venture::xr
+
 namespace venture::quest_layer {
-// A pose at the hand whose -Z points away from that side's shoulder, which
-// steadies it as a Quest's own aim is.
 // The gamepads paired with the headset, as one (org.venture_emu.game.Pad).
 struct PadState {
   bool connected = false;
@@ -39,7 +42,7 @@ struct PadState {
 };
 void set_pad(const PadState& state);
 
-XrPosef point_from_shoulder(const XrPosef& head, const XrVector3f& hand, bool left);
+using xr::point_from_shoulder;  // xr/hands.h
 
 class HandInput {
  public:

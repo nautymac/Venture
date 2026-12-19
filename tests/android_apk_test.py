@@ -770,6 +770,15 @@ class ManifestPermissions(unittest.TestCase):
     # Runtime permissions, each with the newest API level that needs it
     # (None: every level).
     RUNTIME = {'android.permission.WRITE_EXTERNAL_STORAGE': 29}
+    # For the games, which run in Venture's own game process on a headset: the
+    # microphone, which a game asks for itself, and the headset's hand and eye
+    # tracking, which Venture asks for before a game starts (Installer.askForHands).
+    GAMES = {
+        'android.permission.MODIFY_AUDIO_SETTINGS',
+        'android.permission.RECORD_AUDIO',
+        'com.picovr.permission.HAND_TRACKING',
+        'com.picovr.permission.EYE_TRACKING',
+    }
     NEVER = {
         'android.permission.MANAGE_EXTERNAL_STORAGE',
         'android.permission.READ_EXTERNAL_STORAGE',
@@ -797,7 +806,10 @@ class ManifestPermissions(unittest.TestCase):
     def test_only_known_permissions(self):
         declared = self.permissions()
         self.assertFalse(set(declared) & self.NEVER)
-        self.assertEqual(set(declared) - self.NORMAL - set(self.RUNTIME), set())
+        self.assertEqual(set(declared) - self.NORMAL - set(self.RUNTIME) - self.GAMES, set())
+        for name in self.GAMES & set(declared):
+            if name.startswith('com.picovr.'):
+                self.assertIn('"' + name + '"', self.java, f'{name} is declared but never asked for')
 
     def test_runtime_permissions_are_bounded_and_requested(self):
         declared = self.permissions()

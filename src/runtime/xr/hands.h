@@ -22,6 +22,10 @@ void controller_hand_joints(bool left, const XrSpaceLocation &grip, float trigge
                             XrHandJointLocationsEXT &out);
 void hand_aim(const XrHandJointLocationsEXT &, std::array<bool, 4> &pinching,
               XrHandTrackingAimStateFB &);
+// A pose at the hand whose -Z points away from that side's shoulder, as a Quest's
+// aim does: steadier than the wrist's own turn, which swings the ray about.
+// `head` and `hand` in one space whose +Y is up.
+XrPosef point_from_shoulder(const XrPosef& head, const XrVector3f& hand, bool left);
 void hand_capsules(const XrHandJointLocationsEXT &, XrHandTrackingCapsulesStateFB &);
 // Scale fallback joints about the wrist against our bind skeleton. Native FB
 // mesh/scale implementations are forwarded to the host instead.

@@ -112,6 +112,17 @@ bool same_pose(const XrPosef& a, const XrPosef& b) {
 TEST_CASE("the layer answers Quest extensions at the versions Quest games are built against") {
   for (const auto& extension : quest_layer::emulated_extensions()) {
     CAPTURE(extension.name);
+    // Worked out of the host's hand joints: the PC bridge offers these two only
+    // on a host that tracks hands (hle/openxr/state.cpp), so they are not in
+    // the table of what Venture answers everywhere.
+    if (std::string_view(extension.name) == "XR_FB_hand_tracking_aim") {
+      CHECK(extension.version == XR_FB_hand_tracking_aim_SPEC_VERSION);
+      continue;
+    }
+    if (std::string_view(extension.name) == "XR_FB_hand_tracking_mesh") {
+      CHECK(extension.version == XR_FB_hand_tracking_mesh_SPEC_VERSION);
+      continue;
+    }
     const auto* quest = quest_xr::find(extension.name);
     REQUIRE(quest);
     CHECK(quest->kind == quest_xr::Kind::emulated);

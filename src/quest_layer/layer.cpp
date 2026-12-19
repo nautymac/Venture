@@ -4,10 +4,9 @@
 #include "quest_layer/stereo_images.h"
 #include "quest_layer/layer_fix.h"
 #include "quest_layer/records.h"
+#include "quest_layer/hand_input.h"
 #ifdef __ANDROID__
 #include "quest_layer/game_repairs.h"
-#include "quest_layer/hand_input.h"
-#include "quest_layer/parallel_eyes.h"
 #include "quest_layer/surface_turn.h"
 #endif
 #ifdef __ANDROID__
@@ -32,6 +31,7 @@
 #endif
 
 #include "xr/hands.h"
+#include "xr/parallel_eyes.h"
 #include "xr/math.h"
 
 #include <algorithm>
@@ -1226,7 +1226,7 @@ XRAPI_ATTR XrResult XRAPI_CALL locate_views(XrSession session, const XrViewLocat
     return result;
   auto& both = *reinterpret_cast<XrView(*)[2]>(views);
   const auto was = both[0].fov;
-  if (parallel_eyes(both))
+  if (xr::parallel_eyes(both))
     VENTURE_QUEST_RECORD_ONCE("eyes: the displays turn apart, the game draws parallel; the left covers " +
                               std::to_string(was.angleLeft * 57.29578f) + " to " + std::to_string(was.angleRight * 57.29578f) +
                               " degrees, and straight ahead " + std::to_string(both[0].fov.angleLeft * 57.29578f) + " to " +

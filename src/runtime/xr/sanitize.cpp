@@ -4,7 +4,11 @@
 #include <cmath>
 #include <mutex>
 
+#include "common/environment.h"
 #include "common/log.h"
+#include "xr/parallel_eyes.h"
+
+#include <string_view>
 
 namespace venture::xr {
 // A Quest never hands an app NaN. A PC runtime may leave values the flags mark invalid undefined
@@ -53,6 +57,22 @@ void sanitize_views(XrViewState& state, std::uint32_t count, XrView* views) {
         !std::isfinite(f.angleDown) || f.angleLeft >= f.angleRight || f.angleDown >= f.angleUp) {
       note_sanitized("view field of view");
       f = {-0.785398f, 0.785398f, 0.785398f, -0.785398f};
+    }
+  }
+  if (count == 2 && (state.viewStateFlags & XR_VIEW_STATE_ORIENTATION_VALID_BIT)) {
+    // VENTURE_EYES=parallel: a headset whose displays turn apart (parallel_eyes.h).
+    static const bool parallel = [] {
+      const char* value = venture::environment::getenv("VENTURE_EYES");
+      return value && std::string_view(value) == "parallel";
+    }();
+    if (parallel) {
+      const auto was = views[0].fov;
+      static std::atomic<bool> told{false};
+      if (parallel_eyes(*reinterpret_cast<XrView(*)[2]>(views)) && !told.exchange(true))
+        log::info("xr", "The headset's displays turn apart; the game draws parallel eyes: the left covered {:.1f} to {:.1f} "
+                        "degrees, and straight ahead {:.1f} to {:.1f}",
+                  was.angleLeft * 57.29578f, was.angleRight * 57.29578f, views[0].fov.angleLeft * 57.29578f,
+                  views[0].fov.angleRight * 57.29578f);
     }
   }
   if (count == 2) {

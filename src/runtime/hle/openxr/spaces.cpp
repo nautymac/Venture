@@ -68,8 +68,10 @@ XrResult xrLocateSpace(XrSpace space, XrSpace baseSpace, XrTime time, XrSpaceLoc
   if (!valid_handle(space, "XrSpace")) return XR_ERROR_HANDLE_INVALID;
   if (!valid_handle(baseSpace, "XrSpace")) return XR_ERROR_HANDLE_INVALID;
   if (!location || XR_FAILED(validate_struct(location, XR_TYPE_SPACE_LOCATION))) return XR_ERROR_VALIDATION_FAILURE;
-  auto result = host_call<PFN_xrLocateSpace, "xrLocateSpace">(controls::located_space(space),
-                                                             controls::located_space(baseSpace), time, location);
+  auto result = controls::pad_locate(space, baseSpace, time, location)
+                    ? XR_SUCCESS
+                    : host_call<PFN_xrLocateSpace, "xrLocateSpace">(controls::located_space(space),
+                                                                   controls::located_space(baseSpace), time, location);
   if (XR_SUCCEEDED(result)) {
     if (!anchor_locatable(space) || !anchor_locatable(baseSpace)) location->locationFlags = 0;
     sanitize(location->locationFlags, location->pose);
@@ -105,8 +107,10 @@ XrResult xrLocateSpaces(XrSession handle, const XrSpacesLocateInfo *info, XrSpac
       return XR_ERROR_HANDLE_INVALID;
     if (velocities)
       locations[i].next = &speed[i];
-    auto r = ::xrLocateSpace(controls::located_space(info->spaces[i]), controls::located_space(info->baseSpace),
-                             info->time, &locations[i]);
+    auto r = controls::pad_locate(info->spaces[i], info->baseSpace, info->time, &locations[i])
+                 ? XR_SUCCESS
+                 : ::xrLocateSpace(controls::located_space(info->spaces[i]), controls::located_space(info->baseSpace),
+                                   info->time, &locations[i]);
     if (XR_FAILED(r))
       return r;
   }

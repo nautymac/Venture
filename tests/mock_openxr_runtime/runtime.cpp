@@ -1879,8 +1879,15 @@ XrResult m_xrLocateViews(XrSession, const XrViewLocateInfo *info, XrViewState *s
     for (auto &angle : degrees) angle *= 3.14159265358979f / 180;
     return degrees;
   }();
+  // VENTURE_MOCK_VIEW_CANT: degrees each display turns outward, as a headset with
+  // canted displays reports its views (an Index, a PICO).
+  static const float cant = [] {
+    const char *text = venture::environment::getenv("VENTURE_MOCK_VIEW_CANT");
+    return text && *text ? float(std::atof(text)) * 3.14159265358979f / 360 : 0.f;
+  }();
   for (int eye = 0; eye < 2; ++eye) {
-    views[eye].pose = venture::xr::compose(head, {{0, 0, 0, 1}, {eye ? 0.032f : -0.032f, 0, 0}});
+    views[eye].pose = venture::xr::compose(
+        head, {{0, (eye ? -1 : 1) * std::sin(cant), 0, std::cos(cant)}, {eye ? 0.032f : -0.032f, 0, 0}});
     auto f = script.view_fov.value_or(env_fov.value_or(
         std::array{mock::host_fov[0], mock::host_fov[1], mock::host_fov[2], mock::host_fov[3]}));
     if (eye && !script.view_fov && env_fov) f = {-f[1], -f[0], f[2], f[3]};

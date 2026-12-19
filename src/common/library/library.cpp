@@ -871,6 +871,7 @@ Settings Settings::load(const fs::path &data) {
         if (config.is_object() && id.size() <= 64) s.game_controls[id] = controls::decode(config.dump());
     if (const auto hands = str(controls, "hands"); hands == "eyes" || hands == "hands" || hands == "off")
       s.hand_control = hands;
+    s.pad_touch = str(controls, "gamepad") == "touch";
     if (const auto& gear = field(controls, "gearVr"); gear.is_object()) s.gear_controls = controls::decode(gear.dump());
     if (const auto& games = field(controls, "gearVrGames"); games.is_object())
       for (const auto& [id, config] : games.items())
@@ -914,6 +915,7 @@ Settings Settings::load(const fs::path &data) {
   // "steamFramePassthrough") only recorded a default-off state and are ignored.
   s.passthrough = field(j, "mixedReality") != false;
   s.color_key = field(j, "passthroughColorKey") == true;
+  s.parallel_eyes = field(j, "parallelEyes") == true;
   if (const auto color = str(j, "passthroughKeyColor"); environment::parse_color_key(color))
     s.key_color = color.starts_with('#') ? color.substr(1) : color;
   s.console = field(j, "launchWithConsole") == true;
@@ -978,6 +980,7 @@ void Settings::save(const fs::path &data) const {
          {"interfaceLanguage", interface_language},
          {"mixedReality", passthrough},
          {"passthroughColorKey", color_key},
+         {"parallelEyes", parallel_eyes},
          {"passthroughKeyColor", key_color},
          {"launchWithConsole", console},
          {"checkForUpdates", check_updates},
@@ -1000,6 +1003,7 @@ void Settings::save(const fs::path &data) const {
     for (const auto& [id, config] : game_controls) games[id] = Json::parse(controls::encode(config));
     j["controls"] = Json{{"global", Json::parse(controls::encode(controls))}, {"games", std::move(games)}};
     if (!hand_control.empty()) j["controls"]["hands"] = hand_control;
+    if (pad_touch) j["controls"]["gamepad"] = "touch";
     if (!gear_controls.empty()) j["controls"]["gearVr"] = Json::parse(controls::encode(gear_controls));
     Json gear_games = Json::object();
     for (const auto& [id, config] : game_gear_controls) gear_games[id] = Json::parse(controls::encode(config));
@@ -1069,6 +1073,9 @@ std::vector<std::pair<std::string, std::string>> launch_environment(const Settin
   environment.push_back({"VENTURE_PASSTHROUGH", s.passthrough ? "1" : "0"});
   // The player's controls (the game's own when it has them).
   environment.push_back({"VENTURE_CONTROLS", controls::encode(s.controls_for(app_id))});
+  // A gamepad as the Touch controllers, and the eyes parallel; always set, as above.
+  environment.push_back({"VENTURE_GAMEPAD", s.pad_touch ? "touch" : "gamepad"});
+  environment.push_back({"VENTURE_EYES", s.parallel_eyes ? "parallel" : "headset"});
   // A Gear VR era app's (the runtime decides): its own, else the player's Gear VR controls.
   environment.push_back({"VENTURE_GEAR_VR_CONTROLS", controls::encode(s.gear_controls_for(app_id))});
   // The headset and controller the game is told it runs on; unset is automatic.

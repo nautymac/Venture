@@ -151,6 +151,19 @@ void hand_aim(const XrHandJointLocationsEXT &joints, std::array<bool, 4> &pinchi
   aim.pinchStrengthRing = strengths[2];
   aim.pinchStrengthLittle = strengths[3];
 }
+XrPosef point_from_shoulder(const XrPosef& head, const XrVector3f& hand, bool left) {
+  // The head's turn about the vertical, the shoulders below and behind it.
+  const auto ahead = rotate(head.orientation, {0, 0, -1});
+  const float yaw = std::atan2(-ahead.x, -ahead.z);
+  const XrQuaternionf turn{0, std::sin(yaw / 2), 0, std::cos(yaw / 2)};
+  const auto offset = rotate(turn, {left ? -0.16f : 0.16f, -0.2f, 0.08f});
+  const XrVector3f way{hand.x - head.position.x - offset.x, hand.y - head.position.y - offset.y,
+                       hand.z - head.position.z - offset.z};
+  const float size = length(way);
+  if (size < 1e-5f) return {head.orientation, hand};
+  const float to = std::atan2(-way.x, -way.z), pitch = std::asin(std::clamp(way.y / size, -1.f, 1.f));
+  return {multiply({0, std::sin(to / 2), 0, std::cos(to / 2)}, {std::sin(pitch / 2), 0, 0, std::cos(pitch / 2)}), hand};
+}
 void hand_capsules(const XrHandJointLocationsEXT &joints, XrHandTrackingCapsulesStateFB &out) {
   const int starts[19]{1, 2, 3, 4, 6, 7, 8, 9, 11, 12, 13, 14, 16, 17, 18, 19, 21, 22, 23};
   for (int n = 0; n < 19; ++n) {

@@ -83,6 +83,13 @@ std::array<float, kAxes.size()> android_axes(const State& state);
 // when the pad is gone or has no rumble.
 bool rumble(std::int32_t id, std::uint16_t low, std::uint16_t high, std::uint32_t milliseconds);
 
+// The host's pads as one, for the Touch controllers made of them
+// (xr/pad_touch.h): every button any of them holds, each axis where it is
+// farthest from rest. False with no pad. From its first call the pads are the
+// game's controllers and no longer its Android gamepads: wait() leaves their
+// records out, so that a game which knows both is not played twice.
+bool combined(State& out);
+
 // Blocks up to about a second for the next records, polling the host's pads;
 // empty when nothing changed. One caller at a time.
 std::vector<std::int32_t> wait();
