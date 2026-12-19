@@ -1917,13 +1917,11 @@ XrResult xrEndFrame(XrSession handle, const XrFrameEndInfo *info) {
   for (auto chain : rects.submitted) {
     auto& r = state().swapchains.at(chain);
     r.ever_submitted = true;
-    // Blits, which reverse rows, take single-sample images only. In a GLES
-    // session a Quest compositor samples an Android Surface swapchain like any
-    // GL texture, its first row at the bottom, so such a chain shows upright with
-    // VERTICAL_FLIP (CitraVR sets it on every layer) and upside down without it.
-    // A Vulkan session's images start at the top: Photon's video, an OVRPlugin
-    // surface layer without the flag, is upright.
-    r.flip_rows = (rects.flipped.contains(chain) != (r.android_surface && state().gles)) && r.info.sampleCount == 1;
+    // Blits, which reverse rows, take single-sample images only. A Quest
+    // compositor samples an Android Surface swapchain like a GL texture, its
+    // first row at the bottom, so such a chain shows upright with VERTICAL_FLIP
+    // (CitraVR sets it on every layer) and upside down without it.
+    r.flip_rows = (rects.flipped.contains(chain) != bool(r.android_surface)) && r.info.sampleCount == 1;
   }
   foveate_eye_views(layers, info->displayTime);
   if (venture::environment::getenv("VENTURE_XR_SWAPCHAIN_STATS")) {
