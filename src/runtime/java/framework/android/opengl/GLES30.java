@@ -23,7 +23,6 @@ public class GLES30 extends GLES20 {
   public static native boolean glUnmapBuffer(int target);
 
   public static native void glBindVertexArray(int array);
-  public static native void glReadBuffer(int mode);
   public static void glDrawBuffers(int n, int[] bufs, int offset) { vectors(0, 0, n, bufs, offset); }
   public static void glGenVertexArrays(int n, int[] arrays, int offset) { names(8, n, arrays, offset, "arrays"); }
   public static void glGenVertexArrays(int n, java.nio.IntBuffer arrays) { names(8, n, arrays, "arrays"); }
