@@ -3,6 +3,7 @@ package org.venture_emu.venture;
 
 import android.content.Context;
 import android.content.ContextWrapper;
+import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
@@ -46,6 +47,18 @@ final class GameContext extends ContextWrapper {
     @Override public String getPackageName() {
         return HOST.get() != null ? super.getPackageName() : game.applicationInfo.packageName;
     }
+    // The Quest shell's launch broadcast (com.oculus.vrshell): a Quest app that
+    // only opens a web address in Meta's browser (Netflix) asks the shell this
+    // way. This headset's own browser opens the address.
+    @Override
+    public void sendBroadcast(Intent intent) {
+        if (!VrShell.launch(getBaseContext(), intent)) super.sendBroadcast(intent);
+    }
+    @Override
+    public void sendBroadcast(Intent intent, String permission) {
+        if (!VrShell.launch(getBaseContext(), intent)) super.sendBroadcast(intent, permission);
+    }
+
     @Override public String getPackageCodePath() { return game.apk.getPath(); }
     @Override public String getPackageResourcePath() { return game.apk.getPath(); }
     @Override public ApplicationInfo getApplicationInfo() { return game.applicationInfo; }
