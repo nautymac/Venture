@@ -45,11 +45,46 @@ final class GameContext extends ContextWrapper {
     }
 
     @Override public String getPackageName() {
-        return HOST.get() != null ? super.getPackageName() : game.applicationInfo.packageName;
+        return HOST.get() != null || askedBySystemCheck() ? super.getPackageName() : game.applicationInfo.packageName;
+    }
+
+    // Android classes that send the caller's name to a system service, which checks
+    // it against the calling app: Venture. A game's PendingIntent or notification
+    // under its own name is refused (SecurityException: "not allowed to send as package").
+    private static final String[] SYSTEM_CHECKS = {
+        "android.app.PendingIntent", "android.app.NotificationManager",
+    };
+
+    private static boolean askedBySystemCheck() {
+        StackTraceElement[] frames = new Throwable().getStackTrace();
+        // Our own frames first (this method, getPackageName, a ContextWrapper or two).
+        for (int i = 2; i < frames.length && i < 8; i++) {
+            String type = frames[i].getClassName();
+            for (String check : SYSTEM_CHECKS) if (type.equals(check)) return true;
+        }
+        return false;
     }
     // The Quest shell's launch broadcast (com.oculus.vrshell): a Quest app that
     // only opens a web address in Meta's browser (Netflix) asks the shell this
     // way. This headset's own browser opens the address.
+    // A Quest app asks the shell's home (ACTION_MAIN, CATEGORY_HOME) to show
+    // itself in Meta's home space. On another headset that home is the system's
+    // launcher, which would close the game: the request is left out.
+    static boolean questHome(Intent intent) {
+        if (intent == null || !Intent.ACTION_MAIN.equals(intent.getAction()) || intent.getCategories() == null
+                || !intent.getCategories().contains(Intent.CATEGORY_HOME)) return false;
+        android.util.Log.i("VentureGame", "the game asked for the Quest home (" + intent.toUri(0) + "); left out");
+        return true;
+    }
+    @Override
+    public void startActivity(Intent intent) {
+        if (!questHome(intent)) super.startActivity(intent);
+    }
+    @Override
+    public void startActivity(Intent intent, android.os.Bundle options) {
+        if (!questHome(intent)) super.startActivity(intent, options);
+    }
+
     @Override
     public void sendBroadcast(Intent intent) {
         if (!VrShell.launch(getBaseContext(), intent)) super.sendBroadcast(intent);
