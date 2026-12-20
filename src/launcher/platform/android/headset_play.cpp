@@ -480,7 +480,7 @@ void play_here(const library::Install& install, const fs::path& apk, const fs::p
 
   // The parts come out of Venture's own APK, whose folder Android names anew
   // with every installation, also of the same version.
-  const auto wanted = stamp(plan) + " here-3 " + paths::utf8(fs::path(jni::app().apk));
+  const auto wanted = stamp(plan) + " here-4 " + paths::utf8(fs::path(jni::app().apk));
   if (read_text(stamp_path) != wanted) {
     status("Preparing the game for this headset\xE2\x80\xA6");
     const auto adapted = nh::plan(nh::profile(apk), host());

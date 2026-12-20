@@ -1,0 +1,4 @@
+LIBHZOS_BASE {
+  global: Hz*;
+  local: *;
+};

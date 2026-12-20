@@ -145,6 +145,7 @@ add_custom_command(OUTPUT ${venture_apk}
     --asset game/lib/arm64-v8a/$<TARGET_FILE_NAME:venture_vrapi>=$<TARGET_FILE:venture_vrapi>
     --asset game/lib/arm64-v8a/$<TARGET_FILE_NAME:venture_vrintegration>=$<TARGET_FILE:venture_vrintegration>
     --asset game/lib/arm64-v8a/$<TARGET_FILE_NAME:venture_gles>=$<TARGET_FILE:venture_gles>
+    --asset game/lib/arm64-v8a/libhzos.meta.so=$<TARGET_FILE:venture_hzos>
     --asset game/platform_alias.so=$<TARGET_FILE:venture_platform_alias>
     ${venture_a32_assets}
     --strip ${CMAKE_STRIP}
@@ -158,7 +159,7 @@ add_custom_command(OUTPUT ${venture_apk}
     --work ${CMAKE_CURRENT_BINARY_DIR}/apk-work
     ${venture_apk_debuggable}
     --out ${venture_apk}
-  DEPENDS venture venture_quest_layer venture_platform_loader venture_vrapi venture_vrintegration venture_openxr_loader
+  DEPENDS venture venture_quest_layer venture_platform_loader venture_vrapi venture_vrintegration venture_hzos venture_openxr_loader
     venture_gles
     ${venture_audit_target} ${venture_audit_java}
     venture_platform_alias venture_game_libraries_a32 ${venture_a32_outputs} ${CMAKE_CURRENT_SOURCE_DIR}/AndroidManifest.xml

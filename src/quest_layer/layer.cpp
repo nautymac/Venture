@@ -999,9 +999,22 @@ XRAPI_ATTR XrResult XRAPI_CALL create_android_surface(XrSession session, const X
   const auto create = resolve<PFN_xrCreateSwapchainAndroidSurfaceKHR>(instance->next, instance->handle,
                                                                      "xrCreateSwapchainAndroidSurfaceKHR");
   if (!create) return XR_ERROR_FUNCTION_UNSUPPORTED;
+  // XR_FB_android_surface_swapchain_create answered here (Meta's Spatial SDK
+  // requires it): its flags ask for synchronous frames and the producer's
+  // timestamps, which the runtime's queue does as it does. The runtime does
+  // not know the structure, so it leaves the chain.
+  XrSwapchainCreateInfo trimmed{};
+  if (info && instance->emulates("XR_FB_android_surface_swapchain_create")) {
+    trimmed = *info;
+    auto* node = static_cast<const XrBaseInStructure*>(trimmed.next);
+    while (node && node->type == XR_TYPE_ANDROID_SURFACE_SWAPCHAIN_CREATE_INFO_FB) node = node->next;
+    trimmed.next = node;
+    info = &trimmed;
+  }
   const auto result = create(session, info, out, surface);
   JNIEnv* env = nullptr;
-  if (XR_SUCCEEDED(result) && out && surface && *surface && activity_vm && instance->vulkan.load(std::memory_order_relaxed) &&
+  if (XR_SUCCEEDED(result) && instance->layer_fix && out && surface && *surface && activity_vm &&
+      instance->vulkan.load(std::memory_order_relaxed) &&
       static_cast<JavaVM*>(activity_vm)->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) == JNI_OK) {
     if (auto* window = window_of(env, *surface)) {
       instance->forget_window(*out);
@@ -1616,6 +1629,18 @@ XRAPI_ATTR XrResult XRAPI_CALL poll_event(XrInstance handle, XrEventDataBuffer* 
     return XR_ERROR_VALIDATION_FAILURE;
   }
   const auto result = instance->poll(handle, out);
+  if (result == XR_SUCCESS) {
+    // What the game hears: each session state, and the first event of each other type.
+    if (out->type == XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED) {
+      records::write("event: session state " +
+                     std::to_string(reinterpret_cast<const XrEventDataSessionStateChanged*>(out)->state));
+    } else {
+      static std::mutex seen_mutex;
+      static std::set<int> seen;
+      std::lock_guard seen_lock(seen_mutex);
+      if (seen.insert(int(out->type)).second) records::write("event: type " + std::to_string(int(out->type)));
+    }
+  }
   if (result != XR_EVENT_UNAVAILABLE) return result;
 #ifdef __ANDROID__
   if (instance->hand_input && instance->hand_input->profile_changed()) {
@@ -1675,7 +1700,9 @@ PFN_xrVoidFunction intercept(const Instance& instance, std::string_view name) {
   if (name == "xrCreateSession") return fn(&create_session);
   if (name == "xrCreateSwapchain") return fn(&create_swapchain);
 #ifdef __ANDROID__
-  if (name == "xrCreateSwapchainAndroidSurfaceKHR" && instance.layer_fix) return fn(&create_android_surface);
+  if (name == "xrCreateSwapchainAndroidSurfaceKHR" &&
+      (instance.layer_fix || instance.emulates("XR_FB_android_surface_swapchain_create")))
+    return fn(&create_android_surface);
 #endif
 #ifdef __ANDROID__
   if (instance.layer_fix && name == "xrDestroySwapchain") return fn(&destroy_pico_swapchain);
@@ -1922,6 +1949,35 @@ XRAPI_ATTR XrResult XRAPI_CALL create_api_layer_instance(const XrInstanceCreateI
       names.push_back(XR_KHR_ANDROID_CREATE_INSTANCE_EXTENSION_NAME);
     forwarded.next = &android;
     records::write("instance: named the game's activity, which the game left out");
+  }
+  // A game may name another object than its running activity (Meta's Spatial
+  // SDK can pass its own context). PICO's runtime finds the app's window by it:
+  // with something else the session stays IDLE. Name the activity Venture runs.
+  XrInstanceCreateInfoAndroidKHR own_activity{};
+  if (named && activity_vm && activity_object) {
+    const auto* given = static_cast<const XrInstanceCreateInfoAndroidKHR*>(info->next);
+    JNIEnv* env = nullptr;
+    if (given && given->type == XR_TYPE_INSTANCE_CREATE_INFO_ANDROID_KHR && given->applicationActivity &&
+        static_cast<JavaVM*>(activity_vm)->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) == JNI_OK) {
+      const auto object = static_cast<jobject>(given->applicationActivity);
+      if (!env->IsSameObject(object, static_cast<jobject>(activity_object))) {
+        std::string kind = "?";
+        if (jclass type = env->GetObjectClass(object)) {
+          jclass meta = env->GetObjectClass(type);
+          jmethodID name = env->GetMethodID(meta, "getName", "()Ljava/lang/String;");
+          if (auto text = name ? static_cast<jstring>(env->CallObjectMethod(type, name)) : nullptr) {
+            const char* chars = env->GetStringUTFChars(text, nullptr);
+            kind = chars ? chars : "?";
+            if (chars) env->ReleaseStringUTFChars(text, chars);
+          }
+          if (env->ExceptionCheck()) env->ExceptionClear();
+        }
+        own_activity = *given;
+        own_activity.applicationActivity = activity_object;
+        forwarded.next = &own_activity;
+        records::write("instance: the game named " + kind + ", not its running activity; named the activity");
+      }
+    }
   }
 #endif
   forwarded.enabledExtensionCount = static_cast<std::uint32_t>(names.size());

@@ -7,6 +7,7 @@ import android.content.pm.ActivityInfo;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
+import android.content.pm.ProviderInfo;
 import android.content.res.Resources;
 
 /**
@@ -66,6 +67,33 @@ final class GamePackages extends GamePackagesBase {
     public ActivityInfo getActivityInfo(ComponentName component, ComponentInfoFlags flags)
             throws NameNotFoundException {
         return self(component.getPackageName()) ? getActivityInfo(component, 0) : base.getActivityInfo(component, flags);
+    }
+
+    // The game is not installed: its providers are known from its APK only.
+    @Override
+    public ProviderInfo getProviderInfo(ComponentName component, int flags) throws NameNotFoundException {
+        if (!self(component.getPackageName())) return base.getProviderInfo(component, flags);
+        ProviderInfo info = game.providerInfo(component.getClassName(), null);
+        if (info == null) throw new NameNotFoundException(component.toString());
+        return info;
+    }
+
+    @Override
+    public ProviderInfo getProviderInfo(ComponentName component, ComponentInfoFlags flags)
+            throws NameNotFoundException {
+        return self(component.getPackageName()) ? getProviderInfo(component, 0) : base.getProviderInfo(component, flags);
+    }
+
+    @Override
+    public ProviderInfo resolveContentProvider(String authority, int flags) {
+        ProviderInfo info = game.providerInfo(null, authority);
+        return info != null ? info : base.resolveContentProvider(authority, flags);
+    }
+
+    @Override
+    public ProviderInfo resolveContentProvider(String authority, ComponentInfoFlags flags) {
+        ProviderInfo info = game.providerInfo(null, authority);
+        return info != null ? info : base.resolveContentProvider(authority, flags);
     }
 
     @Override

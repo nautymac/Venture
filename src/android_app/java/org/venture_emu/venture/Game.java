@@ -124,6 +124,7 @@ final class Game {
         GameContext context = new GameContext(host, this);
         application = Instrumentation.newApplication(type, context);
 
+        watchForStackRequests(host);
         // Venture's own start-up code, then the game's providers, highest initOrder first.
         startProvider("org.venture_emu.game.PlatformInit", null);
         if (info.providers != null) {
@@ -137,6 +138,29 @@ final class Game {
                 if (provider.enabled) startProvider(provider.name, provider);
         }
         application.onCreate();
+        application.registerActivityLifecycleCallbacks(new Application.ActivityLifecycleCallbacks() {
+            @Override public void onActivityCreated(Activity a, android.os.Bundle b) { WindowStandIn.watch(a); }
+            @Override public void onActivityStarted(Activity a) {}
+            @Override public void onActivityResumed(Activity a) { WindowStandIn.resumed(a); }
+            @Override public void onActivityPaused(Activity a) {}
+            @Override public void onActivityStopped(Activity a) {}
+            @Override public void onActivitySaveInstanceState(Activity a, android.os.Bundle b) {}
+            @Override public void onActivityDestroyed(Activity a) { WindowStandIn.resumed(a); }
+        });
+        if ((host.getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0)
+            application.registerActivityLifecycleCallbacks(new Application.ActivityLifecycleCallbacks() {
+                private void note(String step, Activity a) { Log.i(TAG, "lifecycle: " + step + " " + a.getClass().getName()); }
+                @Override public void onActivityPreCreated(Activity a, android.os.Bundle b) { note("creating", a); }
+                @Override public void onActivityCreated(Activity a, android.os.Bundle b) { note("created", a); }
+                @Override public void onActivityStarted(Activity a) { note("started", a); }
+                @Override public void onActivityPreResumed(Activity a) { note("resuming", a); }
+                @Override public void onActivityResumed(Activity a) { note("resumed", a); }
+                @Override public void onActivityPostResumed(Activity a) { note("resumed, after the game's code", a); }
+                @Override public void onActivityPaused(Activity a) { note("paused", a); }
+                @Override public void onActivityStopped(Activity a) { note("stopped", a); }
+                @Override public void onActivitySaveInstanceState(Activity a, android.os.Bundle b) {}
+                @Override public void onActivityDestroyed(Activity a) { note("destroyed", a); }
+            });
     }
 
     /** Writes the files under `folder` into `archive`; false when there are none. */
@@ -195,6 +219,21 @@ final class Game {
         return at;
     }
 
+    /** The game's own provider by class name or authority, with its metadata (androidx.startup reads it). */
+    ProviderInfo providerInfo(String name, String authority) {
+        if (info.providers != null)
+            for (ProviderInfo one : info.providers) {
+                boolean match = name != null ? one.name.equals(name)
+                        : one.authority != null && java.util.Arrays.asList(one.authority.split(";")).contains(authority);
+                if (match) {
+                    ProviderInfo at = new ProviderInfo(one);
+                    at.applicationInfo = applicationInfo;
+                    return at;
+                }
+            }
+        return null;
+    }
+
     ActivityInfo activityInfo(String name) {
         if (info.activities != null)
             for (ActivityInfo one : info.activities)
@@ -239,5 +278,32 @@ final class Game {
         Field field = type.getDeclaredField(name);
         field.setAccessible(true);
         field.set(target, value);
+    }
+
+    /**
+     * A development build only: while /data/local/tmp/venture-stacks exists
+     * (adb's shell can make it), every thread's stack goes to logcat
+     * (tag VentureStacks) once for each change of the file. Without root a
+     * game that waits forever shows no other way where it waits.
+     */
+    private static void watchForStackRequests(Context host) {
+        if ((host.getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0) return;
+        Thread watcher = new Thread(new Runnable() { @Override public void run() {
+            java.io.File request = new java.io.File("/data/local/tmp/venture-stacks");
+            long seen = 0;
+            while (true) {
+                try { Thread.sleep(1000); } catch (InterruptedException e) { return; }
+                long stamp = request.exists() ? request.lastModified() : 0;
+                if (stamp == 0 || stamp == seen) continue;
+                seen = stamp;
+                for (java.util.Map.Entry<Thread, StackTraceElement[]> entry : Thread.getAllStackTraces().entrySet()) {
+                    StringBuilder text = new StringBuilder("\"" + entry.getKey().getName() + "\" " + entry.getKey().getState());
+                    for (StackTraceElement frame : entry.getValue()) text.append("\n    at ").append(frame);
+                    Log.w("VentureStacks", text.toString());
+                }
+            }
+        } }, "VentureStacks");
+        watcher.setDaemon(true);
+        watcher.start();
     }
 }

@@ -83,6 +83,14 @@ if(VENTURE_TEST_XR_FALLBACKS)
   target_link_libraries(venture_vrintegration PRIVATE log)
 endif()
 
+# Horizon OS's libhzos.meta.so, which the Spatial SDK's audio library needs
+# (hzos/hzos_stub.c): every call reports it unavailable.
+add_library(venture_hzos SHARED hzos/hzos_stub.c)
+set_target_properties(venture_hzos PROPERTIES OUTPUT_NAME hzos.meta C_VISIBILITY_PRESET hidden)
+target_link_options(venture_hzos PRIVATE -Wl,--no-undefined -Wl,-soname,libhzos.meta.so
+  -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/hzos/hzos.map)
+set_property(TARGET venture_hzos APPEND PROPERTY LINK_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/hzos/hzos.map)
+
 add_library(venture_vrapi SHARED
   game_log.cpp
   vrapi/exports.cpp
