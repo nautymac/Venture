@@ -481,7 +481,11 @@ void play_here(const library::Install& install, const fs::path& apk, const fs::p
   // The parts come out of Venture's own APK, whose folder Android names anew
   // with every installation, also of the same version.
   const auto wanted = stamp(plan) + " here-4 " + paths::utf8(fs::path(jni::app().apk));
-  if (read_text(stamp_path) != wanted) {
+  // A copy cut short (the headset turned off while preparing) can sit beside a
+  // stamp that reached the storage: prepare again when base.apk is not whole.
+  std::error_code size_error;
+  const bool whole = fs::file_size(root / "base.apk", size_error) == fs::file_size(apk, size_error) && !size_error;
+  if (read_text(stamp_path) != wanted || !whole) {
     status("Preparing the game for this headset\xE2\x80\xA6");
     const auto adapted = nh::plan(nh::profile(apk), host());
     if (!adapted.blockers.empty()) throw std::runtime_error(adapted.blockers.front());
