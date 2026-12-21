@@ -1,0 +1,50 @@
+# The venture-pc branch of this fork: upstream's Windows build (windows.yml, unsigned), then the zip and installer
+# go to a pre-release named after the run, so the PC build can be downloaded without Actions access.
+name: Venture PC
+
+on:
+  push:
+    branches: [venture-pc]
+    paths-ignore: ["**.md", "docs/**", "LICENSES/**", ".github/ISSUE_TEMPLATE/**"]
+  workflow_dispatch:
+
+concurrency:
+  group: venture-pc-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  windows:
+    if: github.repository == 'nautymac/Venture'
+    uses: ./.github/workflows/windows.yml
+    with:
+      test: false
+      package: true
+
+  release:
+    needs: windows
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows
+          path: dist
+      - name: Pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v0.3.0-pc.${{ github.run_number }}
+        run: |
+          short=$(echo "$GITHUB_SHA" | cut -c1-7)
+          cat > notes.md <<EOF
+          Venture 0.3.0 (upstream) for a PC with SteamVR, plus this fork's fix for Photon's video playback.
+          Built from venture-pc at $short. Unsigned: Windows may ask before it runs.
+
+          Venture 0.3.0 원본에 이 포크의 Photon 영상 재생 수정을 더한 PC(SteamVR)용 빌드입니다.
+          venture-pc $short 에서 빌드. 서명하지 않아 Windows가 실행 전에 확인을 물을 수 있습니다.
+          EOF
+          gh release create "$TAG" -R "$GITHUB_REPOSITORY" --prerelease --target "$GITHUB_SHA" \
+            --title "Venture PC $TAG" --notes-file notes.md \
+            dist/Venture-windows64.zip dist/Venture-windows64-setup.exe
