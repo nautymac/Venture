@@ -94,6 +94,37 @@ final class GameContext extends ContextWrapper {
         if (!VrShell.launch(getBaseContext(), intent)) super.sendBroadcast(intent, permission);
     }
 
+    // Quest's own permissions (com.oculus.permission.*, horizonos.permission.*)
+    // do not exist on another headset: Android would always deny them, and a
+    // game that asks for one in VR waits for a question PICO cannot show there
+    // (SKYBOX's Unity asks for eye, face and body tracking and stops). They
+    // count as held; what the game can really use, it learns from OpenXR.
+    private static final java.util.Set<String> questOnly = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private boolean questOnly(String permission) {
+        if ((getBaseContext().getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0)
+            android.util.Log.i("VentureGame", "the game checks " + permission);
+        if (permission == null || !(permission.startsWith("com.oculus.permission.")
+                || permission.startsWith("horizonos.permission."))) return false;
+        if (questOnly.contains(permission)) return true;
+        try {
+            getBaseContext().getPackageManager().getPermissionInfo(permission, 0);
+            return false;  // this headset defines it: Android answers
+        } catch (PackageManager.NameNotFoundException none) {
+            if (questOnly.add(permission))
+                android.util.Log.i("VentureGame", permission + " is Quest's own and not on this headset: held");
+            return true;
+        }
+    }
+    @Override public int checkSelfPermission(String permission) {
+        return questOnly(permission) ? PackageManager.PERMISSION_GRANTED : super.checkSelfPermission(permission);
+    }
+    @Override public int checkCallingOrSelfPermission(String permission) {
+        return questOnly(permission) ? PackageManager.PERMISSION_GRANTED : super.checkCallingOrSelfPermission(permission);
+    }
+    @Override public int checkPermission(String permission, int pid, int uid) {
+        return questOnly(permission) ? PackageManager.PERMISSION_GRANTED : super.checkPermission(permission, pid, uid);
+    }
+
     @Override public String getPackageCodePath() { return game.apk.getPath(); }
     @Override public String getPackageResourcePath() { return game.apk.getPath(); }
     @Override public ApplicationInfo getApplicationInfo() { return game.applicationInfo; }

@@ -125,8 +125,6 @@ final class Game {
         application = Instrumentation.newApplication(type, context);
 
         watchForStackRequests(host);
-        flags = host.getApplicationInfo().flags;
-        blockQuestHome();
         // Venture's own start-up code, then the game's providers, highest initOrder first.
         startProvider("org.venture_emu.game.PlatformInit", null);
         if (info.providers != null) {
@@ -259,6 +257,12 @@ final class Game {
         set(ContextThemeWrapper.class, "mResources", target, null);
         set(ContextThemeWrapper.class, "mTheme", target, null);
         set(Activity.class, "mApplication", target, application);
+        // Its activity starts pass Venture's checks first (GameInstrumentation).
+        Field instrumentation = Activity.class.getDeclaredField("mInstrumentation");
+        instrumentation.setAccessible(true);
+        Object own = instrumentation.get(target);
+        if (own instanceof Instrumentation && !(own instanceof GameInstrumentation))
+            instrumentation.set(target, new GameInstrumentation((Instrumentation) own, real.getApplicationContext()));
         ActivityInfo about = activityInfo(activity);
         int theme = about == null ? 0 : about.getThemeResource();
         if (theme != 0) target.setTheme(theme);
@@ -309,32 +313,4 @@ final class Game {
         watcher.start();
     }
 
-    /**
-     * A Quest app asks Meta's shell home to show it (Disney+ right after its
-     * session starts). Here that home is the system launcher, which closes the
-     * game, so this process's activity starts to the home are blocked
-     * (Instrumentation.ActivityMonitor, which blocks a matching start).
-     */
-    private static int flags;
-    private static int getApplicationInfoFlags() { return flags; }
-
-    private static void blockQuestHome() {
-        try {
-            Class<?> thread = Class.forName("android.app.ActivityThread");
-            Object current = thread.getMethod("currentActivityThread").invoke(null);
-            Instrumentation instrumentation = (Instrumentation) thread.getMethod("getInstrumentation").invoke(current);
-            // The monitor made without a filter sees every start (onStartActivity).
-            instrumentation.addMonitor(new Instrumentation.ActivityMonitor() {
-                @Override public Instrumentation.ActivityResult onStartActivity(Intent intent) {
-                    if (GameContext.questHome(intent))
-                        return new Instrumentation.ActivityResult(Activity.RESULT_CANCELED, null);
-                    if ((getApplicationInfoFlags() & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0)
-                        Log.i(TAG, "the game starts " + intent.toUri(0));
-                    return null;
-                }
-            });
-        } catch (ReflectiveOperationException | RuntimeException e) {
-            Log.w(TAG, "the Quest home cannot be blocked", e);
-        }
-    }
 }

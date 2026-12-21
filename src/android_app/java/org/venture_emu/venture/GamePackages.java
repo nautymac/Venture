@@ -133,4 +133,38 @@ final class GamePackages extends GamePackagesBase {
     public String getInstallerPackageName(String name) {
         return self(name) ? GameHost.packageName() : base.getInstallerPackageName(name);
     }
+
+    // Methods Android keeps out of the SDK, which GamePackagesBase therefore
+    // cannot forward: PackageManager's own versions throw "Not implemented"
+    // or are abstract. Android's permission request (Activity.requestPermissions,
+    // also from a Fragment) asks the first; Android 16 then kills the game's
+    // main thread (SKYBOX: Unity asks for a permission in VR and waits for good).
+    private Object hidden(String name, Class<?>[] types, Object... args) {
+        try {
+            return PackageManager.class.getMethod(name, types).invoke(base, args);
+        } catch (java.lang.reflect.InvocationTargetException e) {
+            Throwable cause = e.getCause();
+            if (cause instanceof RuntimeException) throw (RuntimeException) cause;
+            if (cause instanceof Error) throw (Error) cause;
+            throw new RuntimeException(cause);
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            android.util.Log.w("VentureGame", "PackageManager." + name + " is out of reach", e);
+            return null;
+        }
+    }
+
+    // Android's permission screen: the system's, through the device's PackageManager.
+    public String getPermissionControllerPackageName() {
+        Object name = hidden("getPermissionControllerPackageName", new Class<?>[0]);
+        if (name instanceof String) return (String) name;
+        android.content.pm.ResolveInfo screen = base.resolveActivity(
+                new Intent("android.content.pm.action.REQUEST_PERMISSIONS"), MATCH_SYSTEM_ONLY);
+        return screen != null && screen.activityInfo != null ? screen.activityInfo.packageName
+                : "com.android.permissioncontroller";
+    }
+
+    public boolean shouldShowRequestPermissionRationale(String permission) {
+        Object show = hidden("shouldShowRequestPermissionRationale", new Class<?>[] {String.class}, permission);
+        return show instanceof Boolean && (Boolean) show;
+    }
 }
