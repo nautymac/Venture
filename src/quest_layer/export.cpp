@@ -32,12 +32,17 @@ extern "C" JNIEXPORT void JNICALL Java_org_venture_1emu_game_XrActivity_nativeUs
   JavaVM* vm = nullptr;
   if (env->GetJavaVM(&vm) == JNI_OK) venture::quest_layer::use_activity(vm, env->NewGlobalRef(activity));
 }
-// org.venture_emu.game.Pad: the gamepads paired with the headset, as one.
-extern "C" JNIEXPORT void JNICALL Java_org_venture_1emu_game_Pad_nativePad(JNIEnv*, jclass, jboolean connected, jboolean apart, jint keys,
+// Android reports per-input-device angular velocities in radians per second.
+extern "C" JNIEXPORT void JNICALL Java_org_venture_1emu_game_Pad_nativeGyro(
+    JNIEnv*, jclass, jint side, jlong time, jfloat x, jfloat y, jfloat z) {
+  venture::quest_layer::joy_gyro(side, time, {x, y, z});
+}
+
+extern "C" JNIEXPORT void JNICALL Java_org_venture_1emu_game_Pad_nativePad(JNIEnv*, jclass, jboolean connected, jint sides, jint keys,
                                                                          jfloat left_x, jfloat left_y, jfloat right_x,
                                                                          jfloat right_y, jfloat left_trigger,
                                                                          jfloat right_trigger) {
-  venture::quest_layer::set_pad({connected == JNI_TRUE, apart == JNI_TRUE, std::uint32_t(keys), {{{left_x, left_y}, {right_x, right_y}}},
+  venture::quest_layer::set_pad({connected == JNI_TRUE, unsigned(sides), std::uint32_t(keys), {{{left_x, left_y}, {right_x, right_y}}},
                                  {{left_trigger, right_trigger}}});
 }
 #endif

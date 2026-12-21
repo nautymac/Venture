@@ -11,6 +11,7 @@
 #include "common/json.h"
 #include "common/quest_xr_surface.h"
 #include "headsets.h"
+#include "quest_layer/hand_input.h"
 #include "quest_layer/layer.h"
 #include "quest_layer/stereo_images.h"
 #include "runtime/xr/layer_resolution.h"
@@ -108,6 +109,105 @@ bool same_pose(const XrPosef& a, const XrPosef& b) {
          close(a.orientation.z, b.orientation.z) && close(a.orientation.w, b.orientation.w);
 }
 }  // namespace
+
+TEST_CASE("Joy-Con grip follows the palm independently of the index and tolerates missing joints") {
+  std::array<XrHandJointLocationEXT, XR_HAND_JOINT_COUNT_EXT> list{};
+  XrHandJointLocationsEXT joints{XR_TYPE_HAND_JOINT_LOCATIONS_EXT, nullptr, XR_TRUE, std::uint32_t(list.size()),
+                                 list.data()};
+  auto& palm = list[XR_HAND_JOINT_PALM_EXT];
+  auto& wrist = list[XR_HAND_JOINT_WRIST_EXT];
+  auto& middle = list[XR_HAND_JOINT_MIDDLE_PROXIMAL_EXT];
+  auto& index = list[XR_HAND_JOINT_INDEX_PROXIMAL_EXT];
+  palm.locationFlags = wrist.locationFlags = middle.locationFlags = index.locationFlags =
+      XR_SPACE_LOCATION_POSITION_VALID_BIT;
+  palm.pose.position = {0.16f, 1.28f, -0.41f};
+  wrist.pose.position = {0.2f, 1.3f, -0.36f};
+  middle.pose.position = {0.2f, 1.3f, -0.44f};
+  index.pose.position = {0.18f, 1.3f, -0.46f};
+  XrVector3f center{};
+  REQUIRE(quest_layer::palm_center(joints, center));
+  CHECK(center.x == palm.pose.position.x);
+  CHECK(center.y == palm.pose.position.y);
+  CHECK(center.z == palm.pose.position.z);
+  palm.locationFlags = 0;
+  REQUIRE(quest_layer::palm_center(joints, center));
+  CHECK(center.z == doctest::Approx(-0.4f));
+  middle.locationFlags = 0;
+  REQUIRE(quest_layer::palm_center(joints, center));
+  CHECK(center.x == doctest::Approx(0.19f));
+  wrist.locationFlags = 0;
+  CHECK_FALSE(quest_layer::palm_center(joints, center));
+  joints.isActive = XR_FALSE;
+  palm.locationFlags = XR_SPACE_LOCATION_POSITION_VALID_BIT;
+  CHECK_FALSE(quest_layer::palm_center(joints, center));
+}
+
+TEST_CASE("Joy-Con forward follows the index and stays forward when curled around the rail") {
+  std::array<XrHandJointLocationEXT, XR_HAND_JOINT_COUNT_EXT> list{};
+  XrHandJointLocationsEXT joints{XR_TYPE_HAND_JOINT_LOCATIONS_EXT, nullptr, XR_TRUE, std::uint32_t(list.size()),
+                                 list.data()};
+  auto& wrist = list[XR_HAND_JOINT_WRIST_EXT];
+  auto& base = list[XR_HAND_JOINT_INDEX_PROXIMAL_EXT];
+  auto& tip = list[XR_HAND_JOINT_INDEX_TIP_EXT];
+  wrist.locationFlags = base.locationFlags = tip.locationFlags = XR_SPACE_LOCATION_POSITION_VALID_BIT;
+  wrist.pose.position = {0.2f, 1, -0.3f};
+  base.pose.position = {0.2f, 1, -0.4f};
+  tip.pose.position = {0.23f, 1, -0.46f};
+  auto forward = [&] { return quest_layer::JoyAim::forward(joints); };
+  CHECK(forward().x == doctest::Approx(0.447214f));
+  CHECK(forward().z == doctest::Approx(-0.894427f));
+  tip.pose.position = {0.2f, 0.96f, -0.33f};
+  CHECK(forward().z == doctest::Approx(-1));
+  tip.locationFlags = 0;
+  CHECK(forward().z == doctest::Approx(-1));
+  joints.isActive = XR_FALSE;
+  CHECK(forward().z == 0);
+}
+
+TEST_CASE("Joy-Con tracking has separate optical origins and limits gyro drift and roll") {
+  quest_layer::JoyMotion gyro;
+  quest_layer::JoyAim left, right;
+  const XrVector3f front{0, 0, -1}, up{0, 1, 0};
+  const auto forward_x = [](XrQuaternionf q) { return -2 * (q.x * q.z + q.w * q.y); };
+  gyro.update(10'000'000, {0, 0, 10});
+  CHECK(gyro.rotation.w == 1);
+  gyro.update(10'000'000, {0, 0, 10});
+  gyro.update(200'000'000, {0, 0, 10});
+  CHECK(gyro.rotation.w == 1);
+  const auto a = left.point(1, {-1, 0, -1}, gyro, front, false);
+  const auto b = right.point(1, {1, 0, -1}, gyro, front, false);
+  CHECK(forward_x(a) < 0);
+  CHECK(forward_x(b) > 0);
+  gyro.update(250'000'000, {0, 0, 2});
+  const auto bridged = left.point(50'000'001, {}, gyro, front, false);
+  CHECK(forward_x(bridged) < forward_x(a));
+  gyro.rotation = {0, 0, 1, 0};
+  const auto level = right.point(50'000'001, {}, gyro, front, false);
+  CHECK(1 - 2 * (level.x * level.x + level.z * level.z) == doctest::Approx(1));
+  gyro.rotation = {0, 1, 0, 0};
+  CHECK(same_pose({right.point(90'000'001, {}, gyro, front, false), {}}, {level, {}}));
+  CHECK(same_pose({left.point(500'000'001, {}, gyro, front, false), {}}, {bridged, {}}));
+  CHECK(left.point(500'000'002, front, gyro, up, false).w == doctest::Approx(1));
+}
+
+TEST_CASE("a projected hand UI uses the gaze ray through press, drag and release") {
+  quest_layer::GazeDrag drag;
+  const XrPosef gaze{{0, 0, 0, 1}, {0.1f, 1.6f, -0.1f}};
+  const XrPosef away{{0, 1, 0, 0}, {0, 1.5f, 0}};
+  const XrVector3f hand{0.3f, 1.3f, -0.4f};
+  // The same ray crosses every panel at the gaze point, even with an off-axis hand.
+  CHECK(same_pose(drag.point(1, gaze, hand, false), gaze));
+  CHECK(same_pose(drag.point(2, gaze, hand, true), gaze));
+  CHECK(same_pose(drag.point(3, away, {0.3f, 1.3f, -0.5f}, true), gaze));
+  const auto moved = drag.point(4, away, {0.4f, 1.4f, -0.4f}, true);
+  CHECK(moved.orientation.y < 0);
+  CHECK(moved.orientation.x > 0);
+  CHECK(same_pose(drag.point(5, away, hand, false), moved));
+  CHECK(same_pose(drag.point(5, away, hand, false), moved));
+  CHECK(same_pose(drag.point(6, away, hand, false), away));
+  CHECK(same_pose(drag.point(7, gaze, hand, true), gaze));
+  CHECK(same_pose(drag.point(500'000'008, away, hand, true), away));
+}
 
 TEST_CASE("the layer answers Quest extensions at the versions Quest games are built against") {
   for (const auto& extension : quest_layer::emulated_extensions()) {

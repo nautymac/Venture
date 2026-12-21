@@ -1832,6 +1832,7 @@ XRAPI_ATTR XrResult XRAPI_CALL create_api_layer_instance(const XrInstanceCreateI
   auto state = std::make_unique<Instance>();
 #ifdef __ANDROID__
   std::string hand_control = "off";
+  bool chzzk = false;
 #endif
   try {
     const auto [file, hz] = records::launch_context(about);
@@ -1843,6 +1844,8 @@ XRAPI_ATTR XrResult XRAPI_CALL create_api_layer_instance(const XrInstanceCreateI
 #ifdef __ANDROID__
       state->show_stats = str(settings, "overlay") == "on";
       hand_control = str(settings, "hands");
+      // Standalone games keep their settings in here/<package>/obb.
+      chzzk = file.parent_path().parent_path().filename() == "com.navercorp.chzzkxr";
 #endif
       const auto controller = str(settings, "controller");
       if (controller == "touch") state->preferred_profile = controls::kTouchProfilePath;
@@ -1942,7 +1945,9 @@ XRAPI_ATTR XrResult XRAPI_CALL create_api_layer_instance(const XrInstanceCreateI
     };
     hand_play = also(XR_EXT_HAND_TRACKING_EXTENSION_NAME);
     hand_source = hand_play && also(XR_EXT_HAND_TRACKING_DATA_SOURCE_EXTENSION_NAME);
-    hand_eyes = hand_play && hand_control != "hands" && also(XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME);
+    // CHZZK only uses the eyes when the player explicitly selects them.
+    const bool use_eyes = chzzk && pico && own_hands ? hand_control == "eyes" : hand_control != "hands";
+    hand_eyes = hand_play && use_eyes && also(XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME);
   }
 #endif
 
@@ -2095,10 +2100,13 @@ XRAPI_ATTR XrResult XRAPI_CALL create_api_layer_instance(const XrInstanceCreateI
         const auto chosen = state->mappings.find(std::string(path));
         return controls::resolve(*controls::find_profile(path), chosen == state->mappings.end() ? nullptr : &chosen->second);
       };
+      // CHZZK reads the Touch pointer and trigger together. The free-hand
+      // profile alone left its UI unresponsive even with valid FB aim.
+      const bool touch_ui = chzzk && pico && own_hands;
       state->hand_input = std::make_unique<HandInput>(
           *handle, next,
           resolved(controls::kHandsProfilePath), resolved(controls::kPadProfilePath),
-          hand_eyes, hand_source, !own_hands);
+          hand_eyes, hand_source, !own_hands || touch_ui, touch_ui, touch_ui && hand_control == "eyes");
     }
   }
 #endif

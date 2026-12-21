@@ -6,9 +6,8 @@
 // hand is tracked; with a controller in the hand everything is the runtime's.
 // Which pinch reaches which button is the player's (controls::kHandsProfilePath).
 // A gamepad paired with the headset takes over with its first press, also in a
-// game with hands of its own: the eyes, or the head, point, and its buttons are
-// the Touch controllers' (controls::kPadProfilePath). The hands stay where they
-// are seen, so a Joy-Con in each is close to the real thing.
+// game with hands of its own. A single pad points with the eyes or head.
+// Each Joy-Con uses its own hand and gyroscope (controls::kPadProfilePath).
 #include "common/controls.h"
 
 #ifndef XR_USE_GRAPHICS_API_VULKAN  // xr/api.h
@@ -32,17 +31,50 @@ XrPosef point_from_shoulder(const XrPosef& head, const XrVector3f& hand, bool le
 }  // namespace venture::xr
 
 namespace venture::quest_layer {
-// The gamepads paired with the headset, as one (org.venture_emu.game.Pad).
+// Relative orientation from one Joy-Con's gyroscope. No position is inferred from it.
+struct JoyMotion {
+  XrTime last = 0;
+  XrQuaternionf rotation{0, 0, 0, 1};
+  void update(XrTime time, XrVector3f rate);
+};
+void joy_gyro(int side, XrTime time, XrVector3f rate);
+
+// Grip position in the hand tracker's reference space, independent of aim.
+bool palm_center(const XrHandJointLocationsEXT& joints, XrVector3f& center);
+
+// The optical reference is in LOCAL. Only bridge brief gaps with gyro deltas.
+struct JoyAim {
+  static XrVector3f forward(const XrHandJointLocationsEXT& joints);
+  XrQuaternionf point(XrTime time, XrVector3f finger, const JoyMotion& gyro, XrVector3f fallback, bool recenter);
+
+ private:
+  XrTime anchored_ = 0;
+  XrQuaternionf origin_{0, 0, 0, 1}, orientation_{0, 0, 0, 1};
+};
+
 struct PadState {
   bool connected = false;
-  bool apart = false;      // one in each hand: Joy-Cons
+  unsigned joycons = 0;  // bit 0 left, bit 1 right, zero for a regular gamepad
   std::uint32_t keys = 0;  // Pad.java's bits
   std::array<XrVector2f, 2> sticks{};
   std::array<float, 2> triggers{};
+  std::array<JoyMotion, 2> motion{};
 };
 void set_pad(const PadState& state);
 
 using xr::point_from_shoulder;  // xr/hands.h
+
+// A projection has no known panel distance. Keep the ray on the eyes' line
+// until the game sees an index pinch, then drag that ray with the same tracker.
+struct GazeDrag {
+  XrPosef point(XrTime time, const XrPosef& gaze, XrVector3f at, bool pinched);
+
+ private:
+  XrPosef start_{}, ray_{};
+  XrVector3f began_{};
+  XrTime last_ = 0;
+  bool held_ = false, released_ = false;
+};
 
 class HandInput {
  public:
@@ -50,11 +82,10 @@ class HandInput {
   // `stand_in` the game has hands of its own: it keeps its controllers and its
   // hands as they are, and only asks where a hand points (aim).
   HandInput(XrInstance instance, PFN_xrGetInstanceProcAddr next, const controls::Resolved& controls,
-            const controls::Resolved& pad_controls, bool eyes, bool data_source, bool stand_in);
+            const controls::Resolved& pad_controls, bool eyes, bool data_source, bool stand_in,
+            bool chzzk, bool gaze_pointer);
   // Whether the game's controllers are answered here now.
   bool stands_in() const { return stand_in_ || padded_.load(std::memory_order_relaxed); }
-  // From the hand to what it points at, in `base`; `menu` is the left hand's pinch
-  // with its palm toward the face, a Quest's menu button without controllers.
   bool aim(bool left, XrSpace base, XrTime time, XrPosef& out, bool& menu);
 
   // A game's suggestion for the eyes' profile replaces the one made here: with
@@ -112,6 +143,9 @@ class HandInput {
     // The gamepad's own: a hand seen beside it goes on being read.
     XrVector3f pad_target{};
     bool pad_holding = false, latched = false;
+    GazeDrag drag;
+    XrVector3f forward{}, palm_delta{};
+    JoyAim joy;
     Frame now, before;
   };
   // One thing of a hand that an action reads.
@@ -122,6 +156,10 @@ class HandInput {
     bool operator==(const Source&) const = default;
   };
   struct Action {
+    std::string name;  // for tracing the game's hand bindings and first reads
+    bool read = false, active = false;
+    std::map<XrPath, bool> down;
+    void trace(const char* kind, bool is_active, XrPath user = XR_NULL_PATH, bool pressed = false);
     std::array<std::vector<Source>, 2> sources;
     std::array<bool, 2> aim{}, grip{};
   };
@@ -129,6 +167,7 @@ class HandInput {
     XrAction action = XR_NULL_HANDLE;
     XrPath user = XR_NULL_PATH;
     XrPosef offset{};
+    bool located = false;
   };
 
   template <class F>
@@ -138,7 +177,7 @@ class HandInput {
   void sample(XrTime time);
   // What `from` points at.
   XrVector3f target_of(const XrPosef& from);
-  void sample_hand(Hand& hand, int side, XrTime time, const XrPosef& head, bool seen, const XrPosef* gaze);
+  void sample_hand(Hand& hand, int side, XrTime time, const XrPosef& head, bool seen, const XrPosef* gaze, bool joy);
   void sample_pad(Hand& hand, int side, XrTime time, const PadState& pad, const XrPosef& head, const XrPosef* gaze);
   // The hands an action's query is for that are controllers now.
   std::vector<int> sides(const XrActionStateGetInfo& info);
@@ -148,9 +187,10 @@ class HandInput {
   XrInstance instance_;
   PFN_xrGetInstanceProcAddr next_;
   controls::Resolved controls_, pad_controls_;
-  bool eyes_, data_source_, stand_in_;
+  bool eyes_, data_source_, stand_in_, chzzk_, gaze_pointer_;
   std::atomic<bool> padded_{false};  // the gamepad is in charge
   XrTime pad_used_ = 0;
+  unsigned joycons_ = 0;
   std::mutex mutex_;
   XrSession session_ = XR_NULL_HANDLE;
   std::array<Hand, 2> hands_{};

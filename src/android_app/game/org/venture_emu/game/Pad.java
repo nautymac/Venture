@@ -3,7 +3,12 @@ package org.venture_emu.game;
 
 import android.app.Activity;
 import android.content.Context;
+import android.hardware.Sensor;
+import android.hardware.SensorEvent;
+import android.hardware.SensorEventListener;
+import android.hardware.SensorManager;
 import android.hardware.input.InputManager;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.SparseArray;
@@ -11,6 +16,8 @@ import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.Window;
+
+import java.util.Arrays;
 
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.InvocationTargetException;
@@ -29,7 +36,50 @@ final class Pad implements InvocationHandler, InputManager.InputDeviceListener {
             RIGHT = 1 << 13, L2 = 1 << 14, R2 = 1 << 15;
 
     /** One device: two Joy-Cons are two of them. */
-    private static final class One {
+    private static final class One implements SensorEventListener {
+        final int side; // 0 left, 1 right, -1 ordinary gamepad
+        SensorManager sensors;
+        boolean listening;
+        boolean first = true;
+        One(InputDevice device) {
+            int id = device != null && device.getVendorId() == 0x057e ? device.getProductId() : 0;
+            side = id == 0x2006 ? 0 : id == 0x2007 ? 1 : -1;
+            if (side >= 0 && Build.VERSION.SDK_INT >= 31) {
+                try {
+                    sensors = device.getSensorManager();
+                } catch (RuntimeException ignored) {
+                    // Some input devices expose buttons only.
+                }
+            }
+        }
+
+        void listen(boolean enabled) {
+            if (sensors == null || enabled == listening) return;
+            try {
+                if (!enabled) {
+                    listening = false;
+                    sensors.unregisterListener(this);
+                    return;
+                }
+                Sensor gyro = sensors.getDefaultSensor(Sensor.TYPE_GYROSCOPE);
+                first = true;
+                listening = gyro != null && sensors.registerListener(this, gyro, 10000);
+                android.util.Log.i("VenturePad", "Joy-Con " + side + " gyro registered=" + listening);
+            } catch (RuntimeException e) {
+                android.util.Log.w("VenturePad", "Joy-Con motion unavailable", e);
+            }
+        }
+
+        @Override public void onSensorChanged(SensorEvent event) {
+            if (!listening || event.values.length < 3) return;
+            if (first) {
+                android.util.Log.i("VenturePad", "Joy-Con " + side + " gyro streaming");
+                first = false;
+            }
+            nativeGyro(side, event.timestamp, event.values[0], event.values[1], event.values[2]);
+        }
+        @Override public void onAccuracyChanged(Sensor sensor, int accuracy) {}
+
         int keys;
         // Left stick, right stick, the triggers, the directional pad.
         final float[] axes = new float[8];
@@ -37,6 +87,9 @@ final class Pad implements InvocationHandler, InputManager.InputDeviceListener {
 
     private final Window.Callback game;
     private final SparseArray<One> pads = new SparseArray<>();
+
+    private boolean focused = true;
+    private boolean joyCons;
 
     private Pad(Window.Callback game) { this.game = game; }
 
@@ -47,7 +100,10 @@ final class Pad implements InvocationHandler, InputManager.InputDeviceListener {
         window.setCallback((Window.Callback) Proxy.newProxyInstance(Pad.class.getClassLoader(),
                 new Class<?>[] {Window.Callback.class}, pad));
         InputManager input = (InputManager) activity.getSystemService(Context.INPUT_SERVICE);
-        if (input != null) input.registerInputDeviceListener(pad, new Handler(Looper.getMainLooper()));
+        if (input != null) {
+            input.registerInputDeviceListener(pad, new Handler(Looper.getMainLooper()));
+            for (int id : input.getInputDeviceIds()) pad.onInputDeviceAdded(id);
+        }
     }
 
     @Override
@@ -55,9 +111,15 @@ final class Pad implements InvocationHandler, InputManager.InputDeviceListener {
         String name = method.getName();
         if (name.equals("dispatchKeyEvent") && key((KeyEvent) args[0])) return true;
         if (name.equals("dispatchGenericMotionEvent") && motion((MotionEvent) args[0])) return true;
-        if (name.equals("onWindowFocusChanged") && Boolean.FALSE.equals(args[0])) {
+        if (name.equals("onWindowFocusChanged")) {
+            focused = Boolean.TRUE.equals(args[0]);
             // What is released elsewhere is not told here.
-            for (int i = 0; i < pads.size(); ++i) pads.setValueAt(i, new One());
+            for (int i = 0; i < pads.size(); ++i) {
+                One one = pads.valueAt(i);
+                one.listen(focused);
+                one.keys = 0;
+                Arrays.fill(one.axes, 0);
+            }
             tell();
         }
         try {
@@ -69,7 +131,11 @@ final class Pad implements InvocationHandler, InputManager.InputDeviceListener {
 
     private One of(int device) {
         One one = pads.get(device);
-        if (one == null) pads.put(device, one = new One());
+        if (one == null) {
+            one = new One(InputDevice.getDevice(device));
+            pads.put(device, one);
+            one.listen(focused);
+        }
         return one;
     }
 
@@ -97,9 +163,23 @@ final class Pad implements InvocationHandler, InputManager.InputDeviceListener {
 
     private boolean key(KeyEvent event) {
         if (!event.isFromSource(InputDevice.SOURCE_GAMEPAD) && !event.isFromSource(InputDevice.SOURCE_JOYSTICK)) return false;
-        int bit = bit(event.getKeyCode());
-        if (bit == 0) return false;
         One one = of(event.getDeviceId());
+        int bit = bit(event.getKeyCode());
+        // The rail buttons also report shoulder codes, sometimes for the opposite side.
+        if (one.side == 0) {
+            int scan = event.getScanCode();
+            if (scan == 544 || scan == 547 || bit == UP || bit == RIGHT) bit = Y;
+            else if (scan == 545 || scan == 546 || bit == DOWN || bit == LEFT) bit = X;
+            else if (bit == R1 || bit == R2) bit = 0;
+            else if (bit == SELECT) bit = START;
+        } else if (one.side == 1) {
+            if (bit == L1 || bit == L2) bit = 0;
+            else if (bit == X) bit = A;
+            else if (bit == Y) bit = B;
+            else if (bit == START) bit = SELECT;
+        }
+        if (bit == 0) return false;
+        if (event.getAction() == KeyEvent.ACTION_DOWN) joyCons = one.side >= 0;
         int was = one.keys;
         if (event.getAction() == KeyEvent.ACTION_DOWN) one.keys |= bit;
         else if (event.getAction() == KeyEvent.ACTION_UP) one.keys &= ~bit;
@@ -114,7 +194,8 @@ final class Pad implements InvocationHandler, InputManager.InputDeviceListener {
         InputDevice device = event.getDevice();
         // The right stick is Z and RZ, or RX and RY where a pad has no Z.
         boolean z = device == null || device.getMotionRange(MotionEvent.AXIS_Z, InputDevice.SOURCE_JOYSTICK) != null;
-        float[] axes = of(event.getDeviceId()).axes;
+        One one = of(event.getDeviceId());
+        float[] axes = one.axes;
         axes[0] = event.getAxisValue(MotionEvent.AXIS_X);
         axes[1] = event.getAxisValue(MotionEvent.AXIS_Y);
         axes[2] = event.getAxisValue(z ? MotionEvent.AXIS_Z : MotionEvent.AXIS_RX);
@@ -123,20 +204,32 @@ final class Pad implements InvocationHandler, InputManager.InputDeviceListener {
         axes[5] = larger(event.getAxisValue(MotionEvent.AXIS_RTRIGGER), event.getAxisValue(MotionEvent.AXIS_GAS));
         axes[6] = event.getAxisValue(MotionEvent.AXIS_HAT_X);
         axes[7] = event.getAxisValue(MotionEvent.AXIS_HAT_Y);
+        for (float axis : axes) {
+            if (Math.abs(axis) > 0.3f) joyCons = one.side >= 0;
+        }
         tell();
         return true;
     }
 
-    /** All pads as one. */
+    /** Keep each half on its own Touch side, even with another gamepad paired. */
     private void tell() {
         int keys = 0;
-        boolean apart = false;
+        int sides = 0;
+        boolean connected = false;
         float[] axes = new float[8];
         for (int i = 0; i < pads.size(); ++i) {
             One one = pads.valueAt(i);
+            if (joyCons != (one.side >= 0)) continue;
+            connected = true;
             keys |= one.keys;
-            InputDevice device = InputDevice.getDevice(pads.keyAt(i));
-            apart |= device != null && device.getName().contains("Joy-Con");
+            if (one.side >= 0) {
+                int slot = one.side * 2;
+                sides |= 1 << one.side;
+                axes[slot] = larger(one.axes[0], one.axes[2]);
+                axes[slot + 1] = larger(one.axes[1], one.axes[3]);
+                axes[4 + one.side] = larger(one.axes[4], one.axes[5]);
+                continue;
+            }
             for (int k = 0; k < axes.length; ++k) axes[k] = larger(axes[k], one.axes[k]);
         }
         if (axes[6] < -0.5f) keys |= LEFT;
@@ -144,17 +237,28 @@ final class Pad implements InvocationHandler, InputManager.InputDeviceListener {
         if (axes[7] < -0.5f) keys |= UP;
         if (axes[7] > 0.5f) keys |= DOWN;
         // Up is +Y in OpenXR and -Y in Android.
-        nativePad(pads.size() > 0, apart, keys, axes[0], -axes[1], axes[2], -axes[3], axes[4], axes[5]);
+        nativePad(connected, sides, keys, axes[0], -axes[1], axes[2], -axes[3], axes[4], axes[5]);
     }
 
-    @Override public void onInputDeviceAdded(int device) {}
-    @Override public void onInputDeviceChanged(int device) {}
+    @Override public void onInputDeviceAdded(int device) {
+        InputDevice d = InputDevice.getDevice(device);
+        if (d != null && d.getVendorId() == 0x057e && d.supportsSource(InputDevice.SOURCE_GAMEPAD)
+                && (d.getProductId() == 0x2006 || d.getProductId() == 0x2007)) {
+            of(device);
+            tell();
+        }
+    }
+    @Override public void onInputDeviceChanged(int device) {
+        if (pads.get(device) == null) onInputDeviceAdded(device);
+    }
     @Override public void onInputDeviceRemoved(int device) {
         if (pads.get(device) == null) return;
+        pads.get(device).listen(false);
         pads.remove(device);
         tell();
     }
 
-    private static native void nativePad(boolean connected, boolean apart, int keys, float leftX, float leftY, float rightX,
+    private static native void nativeGyro(int side, long time, float x, float y, float z);
+    private static native void nativePad(boolean connected, int sides, int keys, float leftX, float leftY, float rightX,
                                          float rightY, float leftTrigger, float rightTrigger);
 }

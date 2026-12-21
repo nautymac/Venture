@@ -1,6 +1,6 @@
 # Venture on a PICO headset (unofficial fork)
 
-This branch (`pico-standalone`) is an unofficial fork of [Venture](https://github.com/Villagers654/Venture), based on 0.3.0-rc.7. It is not made or supported by the Venture project. Please do not report problems with it to the upstream project.
+The public `venture-psp` branch is an unofficial PICO fork of [Venture](https://github.com/Villagers654/Venture) 0.3.0. Please report issues with this build to the fork.
 
 Upstream Venture runs Meta Quest games on a PC and shows them in a PC VR headset. This branch adds a second way: the Venture Android app runs the games inside the headset itself, with no PC and no streaming.
 
@@ -9,25 +9,25 @@ Upstream Venture runs Meta Quest games on a PC and shows them in a PC VR headset
 - **Games run from their unchanged APKs.** The app loads a game into its own process. It does not modify, re-sign or repackage the game.
 - **Sign-in happens inside the app.** The PICO browser cannot hand the result back to an app, so Venture shows the Meta sign-in page itself.
 - **PICO corrections.** Layer colours of Vulkan games, video that showed upside down, frames the runtime rejected, passthrough, eyes drawn parallel with the full field of view, and an image leak that ended Photon after a minute and a half.
-- **Play without controllers.** The Controls screen has "Play without controllers": Off, Hands, or Eyes and hands. Games that understand hands keep their own hands.
-- **A gamepad as the Touch controllers.** A connected gamepad (an Xbox pad, a pair of Joy-Con) acts as both controllers, which point where you look. The buttons are listed in the Controls screen as "Eyes and gamepad".
-- **On a PC too.** The same gamepad mode ("A gamepad plays as" in Controls) and the parallel eyes option ("Eyes" in Settings) exist in the PC build of this branch. No PC binaries are published from this fork; build them from source.
+- **Free hands.** CHZZK XR defaults to hand pointing. Open your thumb and index finger, pinch to press the trigger, then move your hand while pinching to drag. To opt into gaze aiming, select Hands and then Eyes and hands under Controls > Play without controllers. Photon uses hand pointing.
+- **Joy-Con.** After pairing with the headset, press a button or move a stick to use the two halves as separate Touch controllers. Grip follows the palm and aim follows the index finger. ZL/ZR operate the triggers and L/R operate the grips. The gyroscopes bridge gaps in direction tracking for up to 0.4 seconds. Position tracking requires the headset cameras to see your hands. Disconnect both halves or restart the game to return to free hands.
+- **Other gamepads.** A single pad such as an Xbox controller supplies both controllers' buttons. Aim uses gaze or head direction depending on settings. See Eyes and gamepad under Controls for button mappings.
 
 ## Tested
 
-On a PICO Space Pro (PICO OS 6.3.1), by one person:
+On PICO Space Pro (B3110, PICO OS 6.3.1), all three apps reached focus and submitted projection frames on a debug build with the same executable code as 0.3.0-pico.1. These per-eye sizes reflect the test headset and each app's own rendering. CHZZK used its original setting. For the other two apps, Venture requested 1.5 times the recommended width and height. These settings are local to the test device.
 
-| Game | Result |
-|---|---|
-| Photon | Video plays. Controlled with a gamepad or Joy-Con. |
-| Angry Birds VR | Playable with hands. |
-| Theater Elsewhere | Shows. Controlled with a gamepad. |
+| App | First projection in this build | Earlier device tests |
+|---|---|---|
+| Photon | 3552x3552 | Video playback and gamepad or Joy-Con input worked on an earlier PICO build. |
+| Angry Birds VR | 3840x3552 | Played using hand tracking on an earlier PICO build. |
+| CHZZK XR | 3630x3360 | Before the palm correction, a worn session logged both index directions and right trigger presses and releases. |
 
-Nothing else has been tried. Other headsets have not been tried.
+The latest palm correction still needs a worn test for aim, selection, dragging and scrolling. Photon playback and Angry Birds VR hand gameplay have yet to be retested on this build. Theater Elsewhere also displayed content and accepted gamepad input on an earlier PICO build.
 
 ## Known problems
 
-- Eye and hand control is hard to use. A gamepad is the comfortable way for now.
+- Photon crashed in the graphics driver on wake while the headset was unworn. This also occurred with the earlier installation.
 - A game sometimes crashes when it is resumed a second time.
 - Apps that need Widevine DRM do not play their video. This fork does not work around DRM.
 - 64-bit ARM only.

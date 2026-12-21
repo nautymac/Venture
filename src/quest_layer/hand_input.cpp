@@ -53,6 +53,15 @@ XrPosef held(const XrPosef& pointing, bool left) {
   const auto straight = xr::compose(pointing, {turn, xr::rotate(turn, {left ? -0.023f : 0.03f, 0, 0})});
   return xr::compose(straight, {{0.5f, 0, 0, 0.8660254f}, {0, -0.03f, 0.04f}});
 }
+// Retain the game's expected grip rotation, but don't translate a measured
+// palm by the synthetic Touch grip offset as the pointer turns.
+XrPosef held_at_palm(const XrPosef& pointing, bool left, XrVector3f palm) {
+  return {held(pointing, left).orientation, palm};
+}
+bool positioned(const XrHandJointLocationsEXT& joints, XrHandJointEXT joint) {
+  return joints.isActive && joints.jointLocations && std::uint32_t(joint) < joints.jointCount &&
+         (joints.jointLocations[joint].locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT);
+}
 XrPosef turned(const controls::Offset& offset, const XrPosef& pose) {
   if (offset.zero()) return pose;
   const auto q = controls::orientation(offset);
@@ -81,9 +90,119 @@ PadState current_pad() {
 }
 }  // namespace
 
+XrPosef GazeDrag::point(XrTime time, const XrPosef& gaze, XrVector3f at, bool pinched) {
+  if (time - last_ > kKept) held_ = false;
+  // Keep the last dragged point on button-up, including repeated reads this frame.
+  if (!pinched) {
+    released_ = held_ || (released_ && time == last_);
+    held_ = false;
+    last_ = time;
+    return released_ ? ray_ : gaze;
+  }
+  last_ = time;
+  if (!held_) {
+    start_ = ray_ = gaze;
+    began_ = at;
+    held_ = true;
+    return ray_;
+  }
+  // Transverse hand travel changes angle, independently of panel distance.
+  const auto way = ahead(start_);
+  const auto moved = sub(at, began_);
+  const auto across = sub(moved, scale(way, dot(moved, way)));
+  ray_ = {look(add(way, scale(across, kGain))), start_.position};
+  return ray_;
+}
+
+void JoyMotion::update(XrTime time, XrVector3f rate) {
+  // hid-nintendo reports both halves as X toward the triggers, Y left, Z up.
+  // In OpenXR local coordinates these are -Z, -X, +Y respectively.
+  const auto elapsed = time - last;
+  if (elapsed <= 0 || !std::isfinite(dot(rate, rate))) return;
+  if (!std::exchange(last, time) || elapsed > 100'000'000) return;
+  const float dt = float(elapsed) * 1e-9f;
+  const float angle = xr::length(rate);
+  if (angle < 0.04f) return;
+  const XrVector3f velocity{-rate.y, rate.z, -rate.x};
+  const float half = angle * dt * 0.5f;
+  const auto axis = scale(velocity, std::sin(half) / angle);
+  const auto q = xr::multiply(rotation, {axis.x, axis.y, axis.z, std::cos(half)});
+  const float length = std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
+  rotation = {q.x / length, q.y / length, q.z / length, q.w / length};
+}
+
+bool palm_center(const XrHandJointLocationsEXT& joints, XrVector3f& center) {
+  if (positioned(joints, XR_HAND_JOINT_PALM_EXT)) {
+    center = joints.jointLocations[XR_HAND_JOINT_PALM_EXT].pose.position;
+    return true;
+  }
+  // The middle knuckle and wrist straddle the palm if the palm joint drops out.
+  if (positioned(joints, XR_HAND_JOINT_WRIST_EXT)) {
+    for (auto joint : {XR_HAND_JOINT_MIDDLE_PROXIMAL_EXT, XR_HAND_JOINT_INDEX_PROXIMAL_EXT}) {
+      if (!positioned(joints, joint)) continue;
+      center = scale(add(joints.jointLocations[XR_HAND_JOINT_WRIST_EXT].pose.position,
+                         joints.jointLocations[joint].pose.position), 0.5f);
+      return true;
+    }
+  }
+  return false;
+}
+
+XrVector3f JoyAim::forward(const XrHandJointLocationsEXT& joints) {
+  const auto valid = [&](XrHandJointEXT joint) { return positioned(joints, joint); };
+  const auto position = [&](XrHandJointEXT joint) { return joints.jointLocations[joint].pose.position; };
+  constexpr auto wrist = XR_HAND_JOINT_WRIST_EXT, base = XR_HAND_JOINT_INDEX_PROXIMAL_EXT,
+                 tip = XR_HAND_JOINT_INDEX_TIP_EXT, middle = XR_HAND_JOINT_MIDDLE_PROXIMAL_EXT;
+  // Gripping the rail curls the fingertip back toward the palm. The knuckles
+  // still give an absolute forward direction, independently for each hand.
+  XrVector3f way{};
+  if (valid(wrist) && (valid(base) || valid(middle))) {
+    auto knuckle = position(valid(base) ? base : middle);
+    if (valid(base) && valid(middle)) knuckle = scale(add(knuckle, position(middle)), 0.5f);
+    const auto axis = sub(knuckle, position(wrist));
+    if (xr::length(axis) > 0.035f) way = unit(axis);
+  }
+  if (valid(base) && valid(tip)) {
+    const auto finger = sub(position(tip), position(base));
+    if (xr::length(finger) > 0.045f) {
+      const auto straight = unit(finger);
+      if (xr::length(way) == 0) return straight;
+      const float extend = std::clamp((dot(straight, way) - 0.45f) / 0.35f, 0.f, 1.f);
+      return unit(add(scale(way, 1 - extend), scale(straight, extend)));
+    }
+  }
+  return way;
+}
+
+XrQuaternionf JoyAim::point(XrTime time, XrVector3f finger, const JoyMotion& gyro, XrVector3f fallback, bool recenter) {
+  if (xr::length(finger) > 0.5f || !anchored_ || recenter) {
+    const auto direction = xr::length(finger) > 0.5f ? finger : fallback;
+    orientation_ = look(direction);
+    origin_ = xr::multiply(orientation_, xr::inverse(gyro.rotation));
+    anchored_ = time;
+  } else if (time - anchored_ <= kKept && gyro.last) {
+    // Remove roll and reject a flipped estimate. Never integrate indefinitely
+    // when a controller is on the table or the hand leaves the camera view.
+    const auto relative = xr::multiply(origin_, gyro.rotation);
+    const auto way = xr::rotate(relative, {0, 0, -1});
+    if (dot(way, xr::rotate(orientation_, {0, 0, -1})) > 0) orientation_ = look(way);
+  }
+  return orientation_;
+}
+
+void joy_gyro(int side, XrTime time, XrVector3f rate) {
+  if (side < 0 || side > 1) return;
+  std::lock_guard lock(pad_mutex);
+  if (pad_state.joycons & (1u << side)) pad_state.motion[side].update(time, rate);
+}
+
 void set_pad(const PadState& state) {
   std::lock_guard lock(pad_mutex);
+  const auto keep = pad_state.joycons & state.joycons;
+  const auto motion = pad_state.motion;
   pad_state = state;
+  for (int side = 0; side < 2; ++side)
+    if (keep & (1u << side)) pad_state.motion[side] = motion[side];
 }
 
 template <class F>
@@ -97,14 +216,17 @@ XrPath HandInput::path(const char* text) {
 }
 
 HandInput::HandInput(XrInstance instance, PFN_xrGetInstanceProcAddr next, const controls::Resolved& controls,
-                     const controls::Resolved& pad_controls, bool eyes, bool data_source, bool stand_in)
+                     const controls::Resolved& pad_controls, bool eyes, bool data_source, bool stand_in,
+                     bool chzzk, bool gaze_pointer)
     : instance_(instance),
       next_(next),
       controls_(controls),
       pad_controls_(pad_controls),
       eyes_(eyes),
       data_source_(data_source),
-      stand_in_(stand_in) {
+      stand_in_(stand_in),
+      chzzk_(chzzk),
+      gaze_pointer_(gaze_pointer) {
   find(string_to_path_, "xrStringToPath");
   find(path_to_string_, "xrPathToString");
   find(locate_, "xrLocateSpace");
@@ -163,6 +285,17 @@ void HandInput::suggested(const XrInteractionProfileSuggestedBinding& info) {
                : std::string();
   };
   const auto name = text(info.interactionProfile);
+  if (chzzk_ && info.suggestedBindings) {
+    std::lock_guard lock(mutex_);
+    records::write("hands: bindings " + name + " (" + std::to_string(info.countSuggestedBindings) + ")");
+    for (std::uint32_t i = 0; i < info.countSuggestedBindings; ++i) {
+      const auto& binding = info.suggestedBindings[i];
+      const auto path = text(binding.binding);
+      if (name == "/interaction_profiles/ext/hand_interaction_ext" || path.ends_with("/pose") ||
+          path.find("/input/trigger") != std::string::npos)
+        records::write("hands: " + actions_[binding.action].name + " = " + path);
+    }
+  }
   if (!controls::is_touch(name) || !info.suggestedBindings) return;
   static constexpr std::array<std::string_view, parts> kParts{
       "/input/index_pinch/click",  "/input/middle_pinch/click", "/input/ring_pinch/click",
@@ -221,9 +354,24 @@ void HandInput::suggested(const XrInteractionProfileSuggestedBinding& info) {
   }
 }
 
-void HandInput::action_created(XrAction action, const XrActionCreateInfo&) {
+void HandInput::Action::trace(const char* kind, bool is_active, XrPath user, bool pressed) {
+  if (!read || (!active && is_active)) {
+    records::write(std::string("hands: read ") + kind + " " + name + (is_active ? " active" : " inactive"));
+    read = true;
+    active = is_active;
+  }
+  if (name == "trigger" || name == "triggerpressed" || name == "hand_trigger_value") {
+    static std::atomic<unsigned> written = 0;
+    if (std::exchange(down[user], pressed) != pressed && written++ < 180)
+      records::write("hands: delivered " + name + " user " + std::to_string(user) + (pressed ? " down" : " up"));
+  }
+}
+
+void HandInput::action_created(XrAction action, const XrActionCreateInfo& info) {
   std::lock_guard lock(mutex_);
-  actions_[action] = {};
+  auto& entry = actions_[action];
+  entry = {};
+  if (chzzk_) entry.name = info.actionName;
 }
 void HandInput::space_created(XrSpace space, const XrActionSpaceCreateInfo& info) {
   std::lock_guard lock(mutex_);
@@ -266,6 +414,7 @@ void HandInput::begin(XrSession session, XrSystemId system) {
                                : "hands: the game has hands of its own; hand tracking ";
   line += told && tracking.supportsHandTracking && hands_[0].tracker && hands_[1].tracker ? "ready" : "missing";
   if (eyes_) line += told && eyes.supportsEyeGazeInteraction && eye_ ? ", eyes ready" : ", eyes missing";
+  if (chzzk_) line += gaze_pointer_ ? ", CHZZK gaze pointer" : ", CHZZK hand pointer";
   records::write(line);
 }
 void HandInput::end() {
@@ -281,6 +430,9 @@ void HandInput::end() {
   spaces_.clear();
   session_ = XR_NULL_HANDLE;
   eye_attached_ = gaze_known_ = false;
+  padded_.store(false, std::memory_order_relaxed);
+  joycons_ = 0;
+  pad_used_ = last_ = 0;
 }
 
 XrResult HandInput::attach(XrSession session, const XrSessionActionSetsAttachInfo& info) {
@@ -381,24 +533,42 @@ void HandInput::sample(XrTime time) {
   }
   // From between the eyes, so that it meets what is looked at however far it is.
   const XrPosef gaze{look(gaze_), head.position};
-  for (int side = 0; side < 2; ++side) sample_hand(hands_[side], side, time, head, seen, gaze_known_ ? &gaze : nullptr);
-
   const auto pad = current_pad();
   const auto away = [](const XrVector2f& stick) { return std::hypot(stick.x, stick.y) > 0.3f; };
   const bool used = pad.connected && (pad.keys || away(pad.sticks[0]) || away(pad.sticks[1]) || pad.triggers[0] > 0.3f ||
                                       pad.triggers[1] > 0.3f);
   if (used) pad_used_ = time;
   bool padded = padded_.load(std::memory_order_relaxed);
-  if (used && seen && !padded) {
+  if (pad.joycons != joycons_) {
+    for (int side = 0; side < 2; ++side) {
+      if (!((joycons_ ^ pad.joycons) & (1u << side))) continue;
+      auto& hand = hands_[side];
+      hand.joy = {};
+      hand.seen = 0;
+      hand.palm_delta = {};
+      hand.active = hand.holding = hand.pad_holding = hand.latched = false;
+      hand.open = false;
+      hand.finger = -1;
+      hand.pinching = {};
+      hand.drag = {};
+    }
+    padded = false;
+    joycons_ = pad.joycons;
+  }
+  if ((used || pad.joycons) && seen && !padded) {
     padded = true;
     static int written = 0;
-    if (written++ < 6) records::write(std::string("hands: a gamepad is the controllers, ") + (gaze_known_ ? "the eyes point" : "the head points"));
+    if (pad.joycons) records::write("hands: independent Joy-Con controllers, mask " + std::to_string(pad.joycons));
+    else if (written++ < 6) records::write(std::string("hands: a gamepad is the controllers, ") + (gaze_known_ ? "the eyes point" : "the head points"));
   }
+  const bool hand_gaze = gaze_known_ && (!chzzk_ || gaze_pointer_);
+  for (int side = 0; side < 2; ++side)
+    sample_hand(hands_[side], side, time, head, seen, hand_gaze ? &gaze : nullptr, pad.joycons != 0);
   // A hand raised to pinch, not one at the pad in the lap.
   const bool raised = std::ranges::any_of(hands_, [&](const Hand& hand) {
     return hand.active && hand.seen == time && hand.finger >= 0 && hand.at.y > head.position.y - 0.45f;
   });
-  if (padded && (!pad.connected || (raised && time - pad_used_ > kPadKept))) {
+  if (padded && (!pad.connected || (!pad.joycons && raised && time - pad_used_ > kPadKept))) {
     padded = false;
     for (auto& hand : hands_) hand.now = {}, hand.holding = hand.pad_holding = hand.latched = false;
   }
@@ -408,17 +578,41 @@ void HandInput::sample(XrTime time) {
   last_ = time;
 }
 
-void HandInput::sample_hand(Hand& hand, int side, XrTime time, const XrPosef& head, bool seen, const XrPosef* gaze) {
+void HandInput::sample_hand(Hand& hand, int side, XrTime time, const XrPosef& head, bool seen, const XrPosef* gaze,
+                            bool joy) {
   hand.before = hand.now;
+  if (joy) hand.now = {};
+  hand.forward = {};
   std::array<XrHandJointLocationEXT, XR_HAND_JOINT_COUNT_EXT> list{};
   XrHandJointLocationsEXT joints{XR_TYPE_HAND_JOINT_LOCATIONS_EXT, nullptr, XR_FALSE, std::uint32_t(list.size()),
                                  list.data()};
   const XrHandJointsLocateInfoEXT info{XR_TYPE_HAND_JOINTS_LOCATE_INFO_EXT, nullptr, local_, time};
   XrHandTrackingAimStateFB state{XR_TYPE_HAND_TRACKING_AIM_STATE_FB};
-  if (seen && hand.tracker && locate_joints_ && XR_SUCCEEDED(locate_joints_(hand.tracker, &info, &joints)) &&
-      joints.isActive)
+  const bool located = seen && hand.tracker && locate_joints_ &&
+                       XR_SUCCEEDED(locate_joints_(hand.tracker, &info, &joints)) && joints.isActive;
+  if (joy) {
+    // The thumb and index tips are often occluded by the Joy-Con. They are
+    // not prerequisites for tracking a controller's position or direction.
+    if (!located) return;
+    hand.forward = JoyAim::forward(joints);
+    XrVector3f palm{};
+    if (!palm_center(joints, palm)) return;
+    state.aimPose.position = positioned(joints, XR_HAND_JOINT_INDEX_PROXIMAL_EXT)
+                                 ? list[XR_HAND_JOINT_INDEX_PROXIMAL_EXT].pose.position : palm;
+    hand.palm_delta = sub(palm, state.aimPose.position);
+    state.status = XR_HAND_TRACKING_AIM_VALID_BIT_FB;
+    if (side == 0) VENTURE_QUEST_RECORD_ONCE(std::string("hands: Joy-Con left palm grip"));
+    if (side == 1) VENTURE_QUEST_RECORD_ONCE(std::string("hands: Joy-Con right palm grip"));
+  } else if (located) {
     xr::hand_aim(joints, hand.pinching, state);
+  }
   if (!(state.status & XR_HAND_TRACKING_AIM_VALID_BIT_FB)) {
+    if (chzzk_) {
+      hand.open = false;
+      hand.finger = -1;
+      hand.drag = {};
+      hand.now = {};
+    }
     if (hand.active && time - hand.seen > kKept && !padded_.load(std::memory_order_relaxed)) {
       hand.active = hand.holding = false;
       hand.pinching = {};
@@ -431,7 +625,7 @@ void HandInput::sample_hand(Hand& hand, int side, XrTime time, const XrPosef& he
     return;
   }
   const auto at = state.aimPose.position;
-  if (hand.active && time > last_ && time - last_ < 200'000'000)
+  if (hand.active && hand.seen == last_ && time > last_ && time - last_ < 200'000'000)
     hand.speed = add(scale(hand.speed, 0.5f), scale(sub(at, hand.at), 0.5e9f / float(time - last_)));
   else
     hand.speed = {};
@@ -439,8 +633,29 @@ void HandInput::sample_hand(Hand& hand, int side, XrTime time, const XrPosef& he
   hand.seen = time;
   if (!hand.active) {
     hand.active = true;
+    if (chzzk_) hand.open = false;
     static int written = 0;
     if (written++ < 6) records::write(std::string("hands: ") + (side ? "right" : "left") + " is a controller");
+  }
+
+  if (joy) return;
+  if (chzzk_) {
+    // A curled hand on acquisition (or holding a Joy-Con) is not a click.
+    // Only a fresh index pinch can press the trigger. Looking never presses it.
+    if (state.pinchStrengthIndex < 0.5f) hand.open = true;
+    if (!hand.pinching[0]) hand.finger = -1;
+    if (hand.open && hand.pinching[0]) hand.open = false, hand.finger = 0;
+    const bool down = hand.finger == 0;
+    hand.now = {};
+    hand.now.pressed[index] = down;
+    hand.pointing = point_from_shoulder(head, at, side == 0);
+    if (gaze) hand.pointing = hand.drag.point(time, *gaze, at, down);
+    else hand.drag = {};
+    hand.aim = turned(controls_.offsets[side], hand.pointing);
+    XrVector3f palm = at;
+    palm_center(joints, palm);
+    hand.grip = turned(controls_.offsets[side], held_at_palm(hand.pointing, side == 0, palm));
+    return;
   }
 
   // The fingers move together: the middle one comes along to the thumb when the
@@ -521,6 +736,11 @@ void HandInput::sample_hand(Hand& hand, int side, XrTime time, const XrPosef& he
 
 void HandInput::sample_pad(Hand& hand, int side, XrTime time, const PadState& pad, const XrPosef& head,
                            const XrPosef* gaze) {
+  if (pad.joycons && !(pad.joycons & (1u << side))) {
+    hand.active = false;
+    hand.now = {};
+    return;
+  }
   Frame now;
   const auto key = [&](std::uint32_t bit) { return pad.keys & bit ? 1.f : 0.f; };
   now.pad[pad_primary] = key(kPrimary[side]);
@@ -541,9 +761,29 @@ void HandInput::sample_pad(Hand& hand, int side, XrTime time, const PadState& pa
   const XrQuaternionf turn{0, std::sin(yaw / 2), 0, std::cos(yaw / 2)};
   const auto rest = add(head.position, xr::rotate(turn, {side ? 0.14f : -0.14f, -0.28f, -0.34f}));
   // One pad in both hands lies in the lap, out of the way of what it points at.
-  if (!hand.active || !pad.apart) hand.at = rest, hand.speed = {};
-  else if (hand.seen != time) hand.at = add(hand.at, scale(sub(rest, hand.at), 0.1f)), hand.speed = {};
+  if (!hand.active || !pad.joycons) hand.at = rest, hand.speed = {};
+  else if (hand.seen != time) {
+    hand.speed = {};
+    if (time - hand.seen > kKept) {
+      hand.at = add(hand.at, scale(sub(rest, hand.at), 0.1f));
+      hand.palm_delta = scale(hand.palm_delta, 0.9f);
+    }
+  }
   hand.active = true;
+
+  if (pad.joycons) {
+    const auto& imu = pad.motion[side];
+    const bool center = now.pad[pad_shoulder] && now.pad[pad_stick_click] && !hand.before.pad[pad_stick_click];
+    const bool anchored = xr::length(hand.forward) > 0.5f;
+    if (anchored && side == 0) VENTURE_QUEST_RECORD_ONCE(std::string("hands: Joy-Con left finger reference"));
+    if (anchored && side == 1) VENTURE_QUEST_RECORD_ONCE(std::string("hands: Joy-Con right finger reference"));
+    hand.pointing = {hand.joy.point(time, hand.forward, imu, ahead(head), center), hand.at};
+    hand.aim = turned(pad_controls_.offsets[side], hand.pointing);
+    hand.grip = turned(pad_controls_.offsets[side],
+                       held_at_palm(hand.pointing, side == 0, add(hand.at, hand.palm_delta)));
+    hand.now = now;
+    return;
+  }
 
   // What was looked at as a button went down stays its target until it is let
   // go, or until the eyes clearly move on: a slider follows them.
@@ -616,7 +856,11 @@ bool HandInput::boolean(const XrActionStateGetInfo& info, XrActionStateBoolean& 
   std::lock_guard lock(mutex_);
   const auto action = actions_.find(info.action);
   const auto of = sides(info);
-  if (action == actions_.end() || of.empty()) return false;
+  if (action == actions_.end()) return false;
+  if (of.empty()) {
+    if (chzzk_) action->second.trace("Boolean", state.isActive, info.subactionPath, state.currentState);
+    return false;
+  }
   bool now = false, before = false;
   const std::array<const Frame*, 2> nows{&hands_[0].now, &hands_[1].now}, befores{&hands_[0].before, &hands_[1].before};
   for (const int side : of) {
@@ -627,13 +871,18 @@ bool HandInput::boolean(const XrActionStateGetInfo& info, XrActionStateBoolean& 
   state.currentState = now;
   state.changedSinceLastSync = now != before;
   if (now != before) state.lastChangeTime = last_;
+  if (chzzk_) action->second.trace("Boolean", true, info.subactionPath, now);
   return true;
 }
 bool HandInput::number(const XrActionStateGetInfo& info, XrActionStateFloat& state) {
   std::lock_guard lock(mutex_);
   const auto action = actions_.find(info.action);
   const auto of = sides(info);
-  if (action == actions_.end() || of.empty()) return false;
+  if (action == actions_.end()) return false;
+  if (of.empty()) {
+    if (chzzk_) action->second.trace("Float", state.isActive, info.subactionPath, state.currentState > 0.5f);
+    return false;
+  }
   float now = 0, before = 0;
   const std::array<const Frame*, 2> nows{&hands_[0].now, &hands_[1].now}, befores{&hands_[0].before, &hands_[1].before};
   for (const int side : of) {
@@ -644,13 +893,18 @@ bool HandInput::number(const XrActionStateGetInfo& info, XrActionStateFloat& sta
   state.currentState = now;
   state.changedSinceLastSync = now != before;
   if (now != before) state.lastChangeTime = last_;
+  if (chzzk_) action->second.trace("Float", true, info.subactionPath, now > 0.5f);
   return true;
 }
 bool HandInput::vector(const XrActionStateGetInfo& info, XrActionStateVector2f& state) {
   std::lock_guard lock(mutex_);
   const auto action = actions_.find(info.action);
   const auto of = sides(info);
-  if (action == actions_.end() || of.empty()) return false;
+  if (action == actions_.end()) return false;
+  if (of.empty()) {
+    if (chzzk_) action->second.trace("Vector", state.isActive);
+    return false;
+  }
   const auto farther = [](XrVector2f a, XrVector2f b) { return std::hypot(b.x, b.y) > std::hypot(a.x, a.y) ? b : a; };
   XrVector2f now{}, before{};
   const std::array<const Frame*, 2> nows{&hands_[0].now, &hands_[1].now}, befores{&hands_[0].before, &hands_[1].before};
@@ -662,6 +916,7 @@ bool HandInput::vector(const XrActionStateGetInfo& info, XrActionStateVector2f& 
   state.currentState = now;
   state.changedSinceLastSync = now.x != before.x || now.y != before.y;
   if (state.changedSinceLastSync) state.lastChangeTime = last_;
+  if (chzzk_) action->second.trace("Vector", true);
   return true;
 }
 bool HandInput::pose(const XrActionStateGetInfo& info, XrActionStatePose& state) {
@@ -671,14 +926,22 @@ bool HandInput::pose(const XrActionStateGetInfo& info, XrActionStatePose& state)
   for (const int side : sides(info))
     if (action->second.aim[side] || action->second.grip[side]) {
       state.isActive = XR_TRUE;
+      if (chzzk_) action->second.trace("Pose", true);
       return true;
     }
+  if (chzzk_) action->second.trace("Pose", state.isActive);
   return false;
 }
 
 bool HandInput::locate(XrSpace space, XrSpace base, XrTime time, XrSpaceLocation& out) {
   std::lock_guard lock(mutex_);
   const auto found = spaces_.find(space);
+  if (chzzk_ && found != spaces_.end() && !found->second.located) {
+    found->second.located = true;
+    if (const auto action = actions_.find(found->second.action); action != actions_.end())
+      records::write("hands: locate " + action->second.name + " user " +
+                     std::to_string(found->second.user) + " runtime flags " + std::to_string(out.locationFlags));
+  }
   if (!stands_in() || found == spaces_.end() || !local_ || !locate_) return false;
   const auto action = actions_.find(found->second.action);
   if (action == actions_.end()) return false;
@@ -693,6 +956,7 @@ bool HandInput::locate(XrSpace space, XrSpace base, XrTime time, XrSpaceLocation
     const bool known = (origin.locationFlags & kPlaced) == kPlaced;
     out.locationFlags = known ? kTracked : 0;
     if (known) out.pose = xr::compose(xr::compose(origin.pose, aim ? hand.aim : hand.grip), found->second.offset);
+    if (known && aim && chzzk_) VENTURE_QUEST_RECORD_ONCE(std::string("hands: delivered Touch pointer"));
     auto* next = static_cast<XrBaseOutStructure*>(out.next);
     for (int depth = 0; next && depth < 16; ++depth, next = next->next)
       if (next->type == XR_TYPE_SPACE_VELOCITY) {
