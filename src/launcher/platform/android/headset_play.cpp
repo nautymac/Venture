@@ -559,6 +559,20 @@ void play_here(const library::Install& install, const fs::path& apk, const fs::p
                               jboolean(hands != "hands"));
     jni::take_exception(env);
   }
+  // The game's own runtime permissions, while the launcher's 2D view can ask:
+  // in VR the system's question does not appear and the game waits for it.
+  if (!manifest.permissions.empty()) {
+    status("Asking for the game's permissions\xE2\x80\xA6");
+    auto names = env->NewObjectArray(jsize(manifest.permissions.size()), env->FindClass("java/lang/String"), nullptr);
+    for (std::size_t i = 0; i < manifest.permissions.size(); ++i) {
+      auto one = text(env, manifest.permissions[i]);
+      env->SetObjectArrayElement(names, jsize(i), one);
+      env->DeleteLocalRef(one);
+    }
+    env->CallStaticVoidMethod(jni::classes().installer, method(env, "askForGamePermissions", "([Ljava/lang/String;)V"),
+                              names);
+    jni::take_exception(env);
+  }
   status("Starting the game\xE2\x80\xA6");
   check(call("launchHere", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;", java_path(env, root),
              text(env, activity)));

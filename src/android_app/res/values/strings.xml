@@ -2,5 +2,6 @@
 <resources>
     <string name="app_name" translatable="false">Venture</string>
     <string name="hands_reason">Venture plays the game with your hands, and points where you look. That needs hand and eye tracking.</string>
+    <string name="game_permission_reason">The game asks for this. Inside the headset\'s VR view the question cannot appear and the game would wait for it, so Venture asks now.</string>
     <string name="storage_reason">Venture places each game\'s expansion files in Android/obb, where the game reads them. On this Android version that needs storage access.</string>
 </resources>

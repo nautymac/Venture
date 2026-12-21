@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="game_permission_reason">Le jeu demande cette autorisation. Dans la vue VR du casque, la question ne peut pas s\'afficher et le jeu l\'attendrait : Venture la pose maintenant.</string>
     <string name="hands_reason">Venture fait jouer avec vos mains et pointe là où vous regardez. Il faut pour cela le suivi des mains et des yeux.</string>
     <string name="storage_reason">Venture place les fichiers d\'extension de chaque jeu dans Android/obb, où le jeu les lit. Sur cette version d\'Android, il faut pour cela l\'accès au stockage.</string>
 </resources>

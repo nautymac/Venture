@@ -315,6 +315,34 @@ final class Installer {
      * Asks for what playing without controllers takes: hand tracking, and eye
      * tracking with `eyes`. PICO's permissions; a headset without them is not asked.
      */
+    /**
+     * The runtime permissions a game asks for that Venture holds for it (the
+     * game runs in Venture's process), asked here in the launcher's 2D view:
+     * in VR the system's question does not appear and the game waits for its
+     * answer (SKYBOX's microphone). Hand and eye tracking are askForHands'.
+     */
+    static void askForGamePermissions(String[] names) {
+        Context context = Native.appContext;
+        PackageManager packages = context.getPackageManager();
+        java.util.Set<String> held = new java.util.HashSet<>();
+        try {
+            PackageInfo own = packages.getPackageInfo(context.getPackageName(), PackageManager.GET_PERMISSIONS);
+            if (own.requestedPermissions != null) held.addAll(java.util.Arrays.asList(own.requestedPermissions));
+        } catch (PackageManager.NameNotFoundException e) {
+            return;
+        }
+        for (String name : names) {
+            if (!held.contains(name) || name.startsWith("com.picovr.permission.") || Permissions.granted(name)) continue;
+            try {
+                android.content.pm.PermissionInfo info = packages.getPermissionInfo(name, 0);
+                if (info.getProtection() != android.content.pm.PermissionInfo.PROTECTION_DANGEROUS) continue;
+            } catch (PackageManager.NameNotFoundException e) {
+                continue;
+            }
+            Permissions.request(name, R.string.game_permission_reason);
+        }
+    }
+
     static void askForHands(boolean eyes) {
         String[] names = eyes
                 ? new String[] {"com.picovr.permission.HAND_TRACKING", "com.picovr.permission.EYE_TRACKING"}
