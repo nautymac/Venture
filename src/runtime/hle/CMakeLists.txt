@@ -34,7 +34,7 @@ file(GLOB VENTURE_HLE_SOURCES CONFIGURE_DEPENDS
   "${CMAKE_CURRENT_SOURCE_DIR}/liblog/*.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/libz/*.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/libstdcpp/*.cpp")
-list(APPEND VENTURE_HLE_SOURCES registry.cpp ossdk.cpp)
+list(APPEND VENTURE_HLE_SOURCES registry.cpp ossdk.cpp hzos.cpp)
 add_library(venture_hle STATIC ${VENTURE_HLE_SOURCES})
 target_compile_options(venture_hle PRIVATE -Wall -Wextra -Wpedantic)
 if(WIN32)
