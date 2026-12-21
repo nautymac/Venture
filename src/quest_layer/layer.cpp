@@ -403,6 +403,22 @@ XRAPI_ATTR XrResult XRAPI_CALL create_session(XrInstance handle, const XrSession
       instance->budget = layer_budget(*instance, info->systemId);
       instance->predicted_time.store(0, std::memory_order_relaxed);
     }
+    // The headset's eye size beside what the game is told (Venture's display
+    // setting can change it): the picture sizes in "layers #" compare to these.
+    if (info) {
+      const auto views = resolve<PFN_xrEnumerateViewConfigurationViews>(
+          instance->next, instance->handle, "xrEnumerateViewConfigurationViews");
+      XrViewConfigurationView eye[2]{{XR_TYPE_VIEW_CONFIGURATION_VIEW}, {XR_TYPE_VIEW_CONFIGURATION_VIEW}};
+      std::uint32_t count{};
+      if (views && XR_SUCCEEDED(views(instance->handle, info->systemId, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, 2,
+                                      &count, eye)) && count == 2) {
+        const auto told = xr::override_view_size(instance->display, eye[0]);
+        records::write("views: the headset recommends " + std::to_string(eye[0].recommendedImageRectWidth) + "x" +
+                       std::to_string(eye[0].recommendedImageRectHeight) + " per eye (at most " +
+                       std::to_string(eye[0].maxImageRectWidth) + "x" + std::to_string(eye[0].maxImageRectHeight) +
+                       "); the game is told " + std::to_string(told.width) + "x" + std::to_string(told.height));
+      }
+    }
     bool vulkan = false;
     for (auto* next = info ? static_cast<const XrBaseInStructure*>(info->next) : nullptr; next; next = next->next)
       vulkan |= next->type == XR_TYPE_GRAPHICS_BINDING_VULKAN_KHR;
