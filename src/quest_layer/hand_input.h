@@ -76,21 +76,34 @@ struct GazeDrag {
   bool held_ = false, released_ = false;
 };
 
+// The headset's own index pinch (XR_EXT_hand_interaction), as its menus see it:
+// pressed near the end of its travel, let go well before the fingers part.
+struct NativePinch {
+  bool held = false;
+  bool update(float strength) { return held = strength >= (held ? 0.6f : 0.9f); }
+};
+
 class HandInput {
  public:
   // `eyes`: what the player looks at is what the hands point at. Without
   // `stand_in` the game has hands of its own: it keeps its controllers and its
-  // hands as they are, and only asks where a hand points (aim).
+  // hands as they are, and only asks where a hand points (aim). `native`: the
+  // runtime's own hand ray and pinch (XR_EXT_hand_interaction) are read beside
+  // the joints and used where it has them.
   HandInput(XrInstance instance, PFN_xrGetInstanceProcAddr next, const controls::Resolved& controls,
             const controls::Resolved& pad_controls, bool eyes, bool data_source, bool stand_in,
-            bool chzzk, bool gaze_pointer);
+            bool chzzk, bool gaze_pointer, bool native = false);
   // Whether the game's controllers are answered here now.
   bool stands_in() const { return stand_in_ || padded_.load(std::memory_order_relaxed); }
-  bool aim(bool left, XrSpace base, XrTime time, XrPosef& out, bool& menu);
+  // A game with hands of its own: where the hand points, its menu gesture and,
+  // where the runtime has it, the runtime's index pinch.
+  bool aim(bool left, XrSpace base, XrTime time, XrHandTrackingAimStateFB& state);
 
-  // A game's suggestion for the eyes' profile replaces the one made here: with
-  // this binding beside its own, when `profile` is that profile.
-  bool eye_binding(XrPath profile, XrActionSuggestedBinding& out);
+  // A game's suggestion for the eyes' or the hands' profile replaces the one
+  // made here: these bindings go beside its own, when `profile` is one of them.
+  bool own_bindings(XrPath profile, std::vector<XrActionSuggestedBinding>& out);
+  // The runtime reports the hand profile read here, which the game never asked for.
+  bool hides(XrPath profile);
   // The game's own bindings for a Touch controller, as it suggested them.
   void suggested(const XrInteractionProfileSuggestedBinding& info);
   void action_created(XrAction action, const XrActionCreateInfo& info);
@@ -147,6 +160,11 @@ class HandInput {
     XrVector3f forward{}, palm_delta{};
     JoyAim joy;
     Frame now, before;
+    // The runtime's own: -1 where it has no pinch for the hand this frame.
+    float native_strength = -1;
+    bool native_ray = false;
+    XrQuaternionf native_way{0, 0, 0, 1};  // in local_
+    NativePinch native_pinch;
   };
   // One thing of a hand that an action reads.
   struct Source {
@@ -175,6 +193,7 @@ class HandInput {
   XrPath path(const char* text);
   bool place(XrSpace space, XrTime time, XrPosef& out);
   void sample(XrTime time);
+  void read_native(Hand& hand, int side, XrTime time);
   // What `from` points at.
   XrVector3f target_of(const XrPosef& from);
   void sample_hand(Hand& hand, int side, XrTime time, const XrPosef& head, bool seen, const XrPosef* gaze, bool joy);
@@ -187,7 +206,7 @@ class HandInput {
   XrInstance instance_;
   PFN_xrGetInstanceProcAddr next_;
   controls::Resolved controls_, pad_controls_;
-  bool eyes_, data_source_, stand_in_, chzzk_, gaze_pointer_;
+  bool eyes_, data_source_, stand_in_, chzzk_, gaze_pointer_, native_;
   std::atomic<bool> padded_{false};  // the gamepad is in charge
   XrTime pad_used_ = 0;
   unsigned joycons_ = 0;
@@ -198,6 +217,12 @@ class HandInput {
   XrActionSet eye_set_ = XR_NULL_HANDLE;
   XrAction eye_action_ = XR_NULL_HANDLE;
   bool eye_attached_ = false, gaze_known_ = false;
+  // The runtime's own hand ray and pinch, in an action set of Venture's.
+  XrActionSet hand_set_ = XR_NULL_HANDLE;
+  XrAction native_aim_ = XR_NULL_HANDLE, native_pinch_ = XR_NULL_HANDLE, native_activate_ = XR_NULL_HANDLE;
+  std::array<XrSpace, 2> native_spaces_{};
+  XrPath hand_profile_ = XR_NULL_PATH;
+  bool hand_attached_ = false, game_hands_ = false;
   XrVector3f gaze_{0, 0, -1};  // smoothed, in local_
   XrTime gaze_seen_ = 0, last_ = 0;
   struct Panel {
@@ -220,6 +245,7 @@ class HandInput {
   PFN_xrLocateHandJointsEXT locate_joints_ = nullptr;
   PFN_xrAttachSessionActionSets attach_ = nullptr;
   PFN_xrSyncActions sync_ = nullptr;
+  PFN_xrGetActionStateFloat get_float_ = nullptr;
   PFN_xrGetSystemProperties system_properties_ = nullptr;
 };
 }  // namespace venture::quest_layer

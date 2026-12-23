@@ -209,6 +209,22 @@ TEST_CASE("a projected hand UI uses the gaze ray through press, drag and release
   CHECK(same_pose(drag.point(500'000'008, away, hand, true), away));
 }
 
+TEST_CASE("the headset's own pinch presses near its end and lets go well before the fingers part") {
+  quest_layer::NativePinch pinch;
+  CHECK_FALSE(pinch.update(0.f));
+  CHECK_FALSE(pinch.update(0.85f));
+  CHECK(pinch.update(0.9f));
+  // A wavering pinch stays one press.
+  CHECK(pinch.update(0.7f));
+  CHECK(pinch.update(0.95f));
+  CHECK(pinch.update(0.6f));
+  CHECK_FALSE(pinch.update(0.59f));
+  CHECK_FALSE(pinch.update(0.85f));
+  // A select gesture that is only on or off.
+  CHECK(pinch.update(1.f));
+  CHECK_FALSE(pinch.update(0.f));
+}
+
 TEST_CASE("the layer answers Quest extensions at the versions Quest games are built against") {
   for (const auto& extension : quest_layer::emulated_extensions()) {
     CAPTURE(extension.name);

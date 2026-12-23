@@ -1161,9 +1161,10 @@ XRAPI_ATTR XrResult XRAPI_CALL locate_hand_joints(XrHandTrackerEXT tracker, cons
       (head.locationFlags & placed) == placed)
     aim->aimPose = point_from_shoulder(head.pose, aim->aimPose.position, hand.left);
 #ifdef __ANDROID__
-  if (bool menu = false; (aim->status & XR_HAND_TRACKING_AIM_VALID_BIT_FB) && hand.instance->hand_input &&
-                         hand.instance->hand_input->aim(hand.left, info->baseSpace, info->time, aim->aimPose, menu) && menu)
-    aim->status |= XR_HAND_TRACKING_AIM_MENU_PRESSED_BIT_FB;
+  // Where the hand points, its menu gesture, and the runtime's own pinch where it has one.
+  if ((aim->status & XR_HAND_TRACKING_AIM_VALID_BIT_FB) && hand.instance->hand_input &&
+      hand.instance->hand_input->aim(hand.left, info->baseSpace, info->time, *aim))
+    hand.pinching[0] = (aim->status & XR_HAND_TRACKING_AIM_INDEX_PINCHING_BIT_FB) != 0;
 #endif
   if (const bool index = hand.pinching[0]; index != hand.was) {
     static std::atomic<int> written{0};
@@ -1306,6 +1307,9 @@ XRAPI_ATTR XrResult XRAPI_CALL current_profile(XrSession session, XrPath user, X
   if (!get) return XR_ERROR_FUNCTION_UNSUPPORTED;
   const auto result = get(session, user, out);
 #ifdef __ANDROID__
+  // The hand profile Venture reads for itself is not one the game asked for.
+  if (XR_SUCCEEDED(result) && out && instance->hand_input && instance->hand_input->hides(out->interactionProfile))
+    out->interactionProfile = XR_NULL_PATH;
   if (XR_SUCCEEDED(result) && out && instance->hand_input && instance->hand_input->profile(user, *out)) return result;
 #endif
   if (XR_SUCCEEDED(result) && out && out->interactionProfile != XR_NULL_PATH) {
@@ -1405,15 +1409,16 @@ XRAPI_ATTR XrResult XRAPI_CALL suggest_simple(XrInstance handle, const XrInterac
   const auto suggest = resolve<PFN_xrSuggestInteractionProfileBindings>(
       instance->next, handle, "xrSuggestInteractionProfileBindings");
 #ifdef __ANDROID__
-  if (XrActionSuggestedBinding eye; suggest && instance->hand_input && info->suggestedBindings &&
-                                    instance->hand_input->eye_binding(info->interactionProfile, eye)) {
+  if (suggest && instance->hand_input && info->suggestedBindings) {
     std::vector<XrActionSuggestedBinding> both(info->suggestedBindings, info->suggestedBindings + info->countSuggestedBindings);
-    both.push_back(eye);
-    auto with = *info;
-    with.countSuggestedBindings = std::uint32_t(both.size());
-    with.suggestedBindings = both.data();
-    records::write("hands: the game reads the eyes too");
-    return suggest(handle, &with);
+    if (instance->hand_input->own_bindings(info->interactionProfile, both)) {
+      const bool eyes = both.size() == info->countSuggestedBindings + 1;
+      auto with = *info;
+      with.countSuggestedBindings = std::uint32_t(both.size());
+      with.suggestedBindings = both.data();
+      records::write(eyes ? "hands: the game reads the eyes too" : "hands: the game reads the runtime's hand ray and pinch too");
+      return suggest(handle, &with);
+    }
   }
 #endif
   if (!path || !suggest) return XR_ERROR_FUNCTION_UNSUPPORTED;
@@ -1931,7 +1936,7 @@ XRAPI_ATTR XrResult XRAPI_CALL create_api_layer_instance(const XrInstanceCreateI
   // game made for hands alone keeps them as hands, and so does one that knows
   // both: it has its own way to press and to show them, and only the eyes help.
   const bool pico = available.contains("XR_BD_controller_interaction");
-  bool hand_eyes = false, hand_source = false;
+  bool hand_eyes = false, hand_source = false, hand_native = false;
   bool hand_play = hand_control == "hands" || hand_control == "eyes" || (hand_control.empty() && pico);
   if (const auto* required = std::getenv("VENTURE_HANDS_REQUIRED"); required && *required == '1') hand_play = false;
   const auto* knows = std::getenv("VENTURE_HANDS_KNOWN");
@@ -1948,6 +1953,8 @@ XRAPI_ATTR XrResult XRAPI_CALL create_api_layer_instance(const XrInstanceCreateI
     // CHZZK only uses the eyes when the player explicitly selects them.
     const bool use_eyes = chzzk && pico && own_hands ? hand_control == "eyes" : hand_control != "hands";
     hand_eyes = hand_play && use_eyes && also(XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME);
+    // PICO's own hand ray and pinch, the ones its menus use (XR_EXT_hand_interaction).
+    hand_native = hand_play && pico && also(XR_EXT_HAND_INTERACTION_EXTENSION_NAME);
   }
 #endif
 
@@ -2106,7 +2113,7 @@ XRAPI_ATTR XrResult XRAPI_CALL create_api_layer_instance(const XrInstanceCreateI
       state->hand_input = std::make_unique<HandInput>(
           *handle, next,
           resolved(controls::kHandsProfilePath), resolved(controls::kPadProfilePath),
-          hand_eyes, hand_source, !own_hands || touch_ui, touch_ui, touch_ui && hand_control == "eyes");
+          hand_eyes, hand_source, !own_hands || touch_ui, touch_ui, touch_ui && hand_control == "eyes", hand_native);
     }
   }
 #endif

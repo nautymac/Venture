@@ -217,7 +217,7 @@ XrPath HandInput::path(const char* text) {
 
 HandInput::HandInput(XrInstance instance, PFN_xrGetInstanceProcAddr next, const controls::Resolved& controls,
                      const controls::Resolved& pad_controls, bool eyes, bool data_source, bool stand_in,
-                     bool chzzk, bool gaze_pointer)
+                     bool chzzk, bool gaze_pointer, bool native)
     : instance_(instance),
       next_(next),
       controls_(controls),
@@ -226,7 +226,8 @@ HandInput::HandInput(XrInstance instance, PFN_xrGetInstanceProcAddr next, const 
       data_source_(data_source),
       stand_in_(stand_in),
       chzzk_(chzzk),
-      gaze_pointer_(gaze_pointer) {
+      gaze_pointer_(gaze_pointer),
+      native_(native) {
   find(string_to_path_, "xrStringToPath");
   find(path_to_string_, "xrPathToString");
   find(locate_, "xrLocateSpace");
@@ -238,15 +239,56 @@ HandInput::HandInput(XrInstance instance, PFN_xrGetInstanceProcAddr next, const 
   find(attach_, "xrAttachSessionActionSets");
   find(sync_, "xrSyncActions");
   find(system_properties_, "xrGetSystemProperties");
+  find(get_float_, "xrGetActionStateFloat");
   hands_[0].user = path("/user/hand/left");
   hands_[1].user = path("/user/hand/right");
-  if (!eyes_) return;
   PFN_xrCreateActionSet create_set = nullptr;
+  PFN_xrDestroyActionSet destroy_set = nullptr;
   PFN_xrCreateAction create_action = nullptr;
   PFN_xrSuggestInteractionProfileBindings suggest = nullptr;
   find(create_set, "xrCreateActionSet");
+  find(destroy_set, "xrDestroyActionSet");
   find(create_action, "xrCreateAction");
   find(suggest, "xrSuggestInteractionProfileBindings");
+  if (native_) {
+    // The ray and pinch PICO's own menus use, read as the game reads its own
+    // actions. The joints stay the hands' shape; these say where and when.
+    hand_profile_ = path("/interaction_profiles/ext/hand_interaction_ext");
+    XrActionSetCreateInfo set{XR_TYPE_ACTION_SET_CREATE_INFO};
+    std::strcpy(set.actionSetName, "venture_hands");
+    std::strcpy(set.localizedActionSetName, "Venture hands");
+    const std::array<XrPath, 2> users{hands_[0].user, hands_[1].user};
+    const auto make = [&](const char* name, const char* shown, XrActionType type, XrAction& out) {
+      XrActionCreateInfo action{XR_TYPE_ACTION_CREATE_INFO};
+      std::strcpy(action.actionName, name);
+      std::strcpy(action.localizedActionName, shown);
+      action.actionType = type;
+      action.countSubactionPaths = std::uint32_t(users.size());
+      action.subactionPaths = users.data();
+      return XR_SUCCEEDED(create_action(hand_set_, &action, &out));
+    };
+    std::vector<XrActionSuggestedBinding> list;
+    bool ready = create_set && create_action && suggest && hand_profile_ && users[0] && users[1] &&
+                 XR_SUCCEEDED(create_set(instance_, &set, &hand_set_)) &&
+                 make("venture_hand_aim", "Venture hand aim", XR_ACTION_TYPE_POSE_INPUT, native_aim_) &&
+                 make("venture_hand_pinch", "Venture hand pinch", XR_ACTION_TYPE_FLOAT_INPUT, native_pinch_) &&
+                 make("venture_hand_select", "Venture hand select", XR_ACTION_TYPE_FLOAT_INPUT, native_activate_) &&
+                 own_bindings(hand_profile_, list);
+    if (ready) {
+      XrInteractionProfileSuggestedBinding bindings{XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
+      bindings.interactionProfile = hand_profile_;
+      bindings.countSuggestedBindings = std::uint32_t(list.size());
+      bindings.suggestedBindings = list.data();
+      ready = XR_SUCCEEDED(suggest(instance_, &bindings));
+    }
+    if (!ready) {
+      if (hand_set_ && destroy_set) destroy_set(hand_set_);
+      hand_set_ = XR_NULL_HANDLE;
+      native_aim_ = native_pinch_ = native_activate_ = XR_NULL_HANDLE;
+      records::write("hands: the runtime has no hand ray or pinch of its own, Venture works them out");
+    }
+  }
+  if (!eyes_) return;
   XrActionSetCreateInfo set{XR_TYPE_ACTION_SET_CREATE_INFO};
   std::strcpy(set.actionSetName, "venture_eyes");
   std::strcpy(set.localizedActionSetName, "Venture eyes");
@@ -270,10 +312,22 @@ HandInput::HandInput(XrInstance instance, PFN_xrGetInstanceProcAddr next, const 
   }
 }
 
-bool HandInput::eye_binding(XrPath profile, XrActionSuggestedBinding& out) {
-  if (!eye_action_ || profile != path("/interaction_profiles/ext/eye_gaze_interaction")) return false;
-  out = {eye_action_, path("/user/eyes_ext/input/gaze_ext/pose")};
-  return true;
+bool HandInput::own_bindings(XrPath profile, std::vector<XrActionSuggestedBinding>& out) {
+  const auto before = out.size();
+  if (eye_action_ && profile == path("/interaction_profiles/ext/eye_gaze_interaction"))
+    out.push_back({eye_action_, path("/user/eyes_ext/input/gaze_ext/pose")});
+  if (native_aim_ && profile != XR_NULL_PATH && profile == hand_profile_)
+    for (const std::string root : {"/user/hand/left", "/user/hand/right"}) {
+      out.push_back({native_aim_, path((root + "/input/aim/pose").c_str())});
+      out.push_back({native_pinch_, path((root + "/input/pinch_ext/value").c_str())});
+      out.push_back({native_activate_, path((root + "/input/aim_activate_ext/value").c_str())});
+    }
+  return out.size() > before;
+}
+
+bool HandInput::hides(XrPath profile) {
+  std::lock_guard lock(mutex_);
+  return hand_set_ && profile != XR_NULL_PATH && profile == hand_profile_ && !game_hands_;
 }
 
 void HandInput::suggested(const XrInteractionProfileSuggestedBinding& info) {
@@ -285,6 +339,10 @@ void HandInput::suggested(const XrInteractionProfileSuggestedBinding& info) {
                : std::string();
   };
   const auto name = text(info.interactionProfile);
+  if (info.interactionProfile != XR_NULL_PATH && info.interactionProfile == hand_profile_) {
+    std::lock_guard lock(mutex_);
+    game_hands_ = true;
+  }
   if (chzzk_ && info.suggestedBindings) {
     std::lock_guard lock(mutex_);
     records::write("hands: bindings " + name + " (" + std::to_string(info.countSuggestedBindings) + ")");
@@ -410,10 +468,19 @@ void HandInput::begin(XrSession session, XrSystemId system) {
     info.poseInActionSpace.orientation.w = 1;
     if (XR_FAILED(create_action_space_(session, &info, &eye_))) eye_ = XR_NULL_HANDLE;
   }
+  for (int side = 0; side < 2 && native_aim_ && create_action_space_; ++side) {
+    XrActionSpaceCreateInfo info{XR_TYPE_ACTION_SPACE_CREATE_INFO};
+    info.action = native_aim_;
+    info.subactionPath = hands_[side].user;
+    info.poseInActionSpace.orientation.w = 1;
+    if (XR_FAILED(create_action_space_(session, &info, &native_spaces_[side]))) native_spaces_[side] = XR_NULL_HANDLE;
+  }
   std::string line = stand_in_ ? "hands: free hands are the controllers; hand tracking "
                                : "hands: the game has hands of its own; hand tracking ";
   line += told && tracking.supportsHandTracking && hands_[0].tracker && hands_[1].tracker ? "ready" : "missing";
   if (eyes_) line += told && eyes.supportsEyeGazeInteraction && eye_ ? ", eyes ready" : ", eyes missing";
+  if (native_)
+    line += native_spaces_[0] && native_spaces_[1] ? ", the runtime's hand ray and pinch" : ", no runtime hand ray";
   if (chzzk_) line += gaze_pointer_ ? ", CHZZK gaze pointer" : ", CHZZK hand pointer";
   records::write(line);
 }
@@ -427,9 +494,10 @@ void HandInput::end() {
   }
   // The spaces go with the session.
   local_ = head_ = eye_ = XR_NULL_HANDLE;
+  native_spaces_ = {};
   spaces_.clear();
   session_ = XR_NULL_HANDLE;
-  eye_attached_ = gaze_known_ = false;
+  eye_attached_ = hand_attached_ = gaze_known_ = false;
   padded_.store(false, std::memory_order_relaxed);
   joycons_ = 0;
   pad_used_ = last_ = 0;
@@ -437,16 +505,24 @@ void HandInput::end() {
 
 XrResult HandInput::attach(XrSession session, const XrSessionActionSetsAttachInfo& info) {
   if (!attach_) return XR_ERROR_FUNCTION_UNSUPPORTED;
-  if (eye_set_ && eye_action_ && info.actionSets && info.countActionSets) {
-    std::vector<XrActionSet> sets(info.actionSets, info.actionSets + info.countActionSets);
-    sets.push_back(eye_set_);
-    auto both = info;
-    both.countActionSets = std::uint32_t(sets.size());
-    both.actionSets = sets.data();
-    if (const auto result = attach_(session, &both); XR_SUCCEEDED(result)) {
-      std::lock_guard lock(mutex_);
-      eye_attached_ = true;
-      return result;
+  const bool eyes = eye_set_ && eye_action_, hands = hand_set_ != XR_NULL_HANDLE;
+  if ((eyes || hands) && info.actionSets && info.countActionSets) {
+    // With the hands' set first; should the runtime refuse it, the eyes alone.
+    for (const bool with_hands : {true, false}) {
+      if (with_hands ? !hands : !eyes) continue;
+      std::vector<XrActionSet> sets(info.actionSets, info.actionSets + info.countActionSets);
+      if (eyes) sets.push_back(eye_set_);
+      if (with_hands) sets.push_back(hand_set_);
+      auto both = info;
+      both.countActionSets = std::uint32_t(sets.size());
+      both.actionSets = sets.data();
+      if (const auto result = attach_(session, &both); XR_SUCCEEDED(result)) {
+        std::lock_guard lock(mutex_);
+        eye_attached_ = eyes;
+        hand_attached_ = with_hands;
+        if (hands && !with_hands) records::write("hands: the runtime would not attach its hand ray and pinch");
+        return result;
+      }
     }
   }
   return attach_(session, &info);
@@ -454,9 +530,10 @@ XrResult HandInput::attach(XrSession session, const XrSessionActionSetsAttachInf
 XrResult HandInput::sync(XrSession session, const XrActionsSyncInfo& info, XrTime time) {
   if (!sync_) return XR_ERROR_FUNCTION_UNSUPPORTED;
   XrResult result;
-  if (eye_attached_ && (info.activeActionSets || !info.countActiveActionSets)) {
+  if ((eye_attached_ || hand_attached_) && (info.activeActionSets || !info.countActiveActionSets)) {
     std::vector<XrActiveActionSet> sets(info.activeActionSets, info.activeActionSets + info.countActiveActionSets);
-    sets.push_back({eye_set_, XR_NULL_PATH});
+    if (eye_attached_) sets.push_back({eye_set_, XR_NULL_PATH});
+    if (hand_attached_) sets.push_back({hand_set_, XR_NULL_PATH});
     auto both = info;
     both.countActiveActionSets = std::uint32_t(sets.size());
     both.activeActionSets = sets.data();
@@ -562,8 +639,10 @@ void HandInput::sample(XrTime time) {
     else if (written++ < 6) records::write(std::string("hands: a gamepad is the controllers, ") + (gaze_known_ ? "the eyes point" : "the head points"));
   }
   const bool hand_gaze = gaze_known_ && (!chzzk_ || gaze_pointer_);
-  for (int side = 0; side < 2; ++side)
+  for (int side = 0; side < 2; ++side) {
+    read_native(hands_[side], side, time);
     sample_hand(hands_[side], side, time, head, seen, hand_gaze ? &gaze : nullptr, pad.joycons != 0);
+  }
   // A hand raised to pinch, not one at the pad in the lap.
   const bool raised = std::ranges::any_of(hands_, [&](const Hand& hand) {
     return hand.active && hand.seen == time && hand.finger >= 0 && hand.at.y > head.position.y - 0.45f;
@@ -576,6 +655,25 @@ void HandInput::sample(XrTime time) {
   if (padded && seen)
     for (int side = 0; side < 2; ++side) sample_pad(hands_[side], side, time, pad, head, gaze_known_ ? &gaze : nullptr);
   last_ = time;
+}
+
+void HandInput::read_native(Hand& hand, int side, XrTime time) {
+  hand.native_strength = -1;
+  hand.native_ray = false;
+  if (!hand_attached_ || !session_) return;
+  if (get_float_) {
+    // Its select gesture, or the pinch itself where that is all it has.
+    for (const XrAction action : {native_activate_, native_pinch_}) {
+      const XrActionStateGetInfo get{XR_TYPE_ACTION_STATE_GET_INFO, nullptr, action, hand.user};
+      XrActionStateFloat value{XR_TYPE_ACTION_STATE_FLOAT};
+      if (XR_SUCCEEDED(get_float_(session_, &get, &value)) && value.isActive)
+        hand.native_strength = std::max(hand.native_strength, std::clamp(value.currentState, 0.f, 1.f));
+    }
+  }
+  if (XrPosef ray; native_spaces_[side] && place(native_spaces_[side], time, ray)) {
+    hand.native_ray = true;
+    hand.native_way = ray.orientation;
+  }
 }
 
 void HandInput::sample_hand(Hand& hand, int side, XrTime time, const XrPosef& head, bool seen, const XrPosef* gaze,
@@ -605,6 +703,27 @@ void HandInput::sample_hand(Hand& hand, int side, XrTime time, const XrPosef& he
     if (side == 1) VENTURE_QUEST_RECORD_ONCE(std::string("hands: Joy-Con right palm grip"));
   } else if (located) {
     xr::hand_aim(joints, hand.pinching, state);
+    if (hand.native_strength >= 0 && (state.status & XR_HAND_TRACKING_AIM_VALID_BIT_FB)) {
+      // The headset's own pinch, as its menus see it, over the fingertips' gap.
+      const float worked_out = state.pinchStrengthIndex;
+      const bool was = hand.native_pinch.held, down = hand.native_pinch.update(hand.native_strength);
+      state.pinchStrengthIndex = hand.native_strength;
+      hand.pinching[0] = down;
+      if (down) state.status |= XR_HAND_TRACKING_AIM_INDEX_PINCHING_BIT_FB;
+      else state.status &= ~XR_HAND_TRACKING_AIM_INDEX_PINCHING_BIT_FB;
+      VENTURE_QUEST_RECORD_ONCE(std::string("hands: the runtime's own pinch"));
+      if (down != was) {
+        static int written = 0;
+        if (written++ < 40) {
+          char line[160];
+          std::snprintf(line, sizeof line, "hands: runtime %s %s at %.2f, the fingertips' %.2f", side ? "right" : "left",
+                        down ? "pinches" : "lets go", hand.native_strength, worked_out);
+          records::write(line);
+        }
+      }
+    } else {
+      hand.native_pinch = {};
+    }
   }
   if (!(state.status & XR_HAND_TRACKING_AIM_VALID_BIT_FB)) {
     if (chzzk_) {
@@ -639,6 +758,13 @@ void HandInput::sample_hand(Hand& hand, int side, XrTime time, const XrPosef& he
   }
 
   if (joy) return;
+  // The headset's own ray where it has one, as its menus point; from the
+  // shoulder through the hand otherwise. It starts where the hand is.
+  const auto pointer = [&] {
+    if (!hand.native_ray) return point_from_shoulder(head, at, side == 0);
+    VENTURE_QUEST_RECORD_ONCE(std::string("hands: the runtime's own ray"));
+    return XrPosef{hand.native_way, at};
+  };
   if (chzzk_) {
     // A curled hand on acquisition (or holding a Joy-Con) is not a click.
     // Only a fresh index pinch can press the trigger. Looking never presses it.
@@ -648,9 +774,8 @@ void HandInput::sample_hand(Hand& hand, int side, XrTime time, const XrPosef& he
     const bool down = hand.finger == 0;
     hand.now = {};
     hand.now.pressed[index] = down;
-    hand.pointing = point_from_shoulder(head, at, side == 0);
-    if (gaze) hand.pointing = hand.drag.point(time, *gaze, at, down);
-    else hand.drag = {};
+    hand.pointing = gaze ? hand.drag.point(time, *gaze, at, down) : pointer();
+    if (!gaze) hand.drag = {};
     hand.aim = turned(controls_.offsets[side], hand.pointing);
     XrVector3f palm = at;
     palm_center(joints, palm);
@@ -693,7 +818,7 @@ void HandInput::sample_hand(Hand& hand, int side, XrTime time, const XrPosef& he
   hand.holding = holding;
   // Also as it lets go: what was dragged is dropped where the hand took it.
   const bool held_yet = holding || any_of(hand.now.pressed);
-  XrPosef pointing = point_from_shoulder(head, at, side == 0);
+  XrPosef pointing = gaze ? XrPosef{} : pointer();
   if (gaze) {
     const auto target = held_yet ? add(hand.target, scale(sub(at, hand.began), kGain * reach_)) : target_of(*gaze);
     pointing = {look(sub(target, at)), at};
@@ -989,15 +1114,20 @@ bool HandInput::profile_changed() {
   }
   return changed && session_;
 }
-bool HandInput::aim(bool left, XrSpace base, XrTime time, XrPosef& out, bool& menu) {
+bool HandInput::aim(bool left, XrSpace base, XrTime time, XrHandTrackingAimStateFB& state) {
   std::lock_guard lock(mutex_);
   const auto& hand = hands_[left ? 0 : 1];
   XrSpaceLocation origin{XR_TYPE_SPACE_LOCATION};
   if (!hand.active || !local_ || !locate_ || XR_FAILED(locate_(local_, base, time, &origin)) ||
       (origin.locationFlags & kPlaced) != kPlaced)
     return false;
-  out = xr::compose(origin.pose, hand.pointing);
-  menu = left && hand.now.pressed[palm_index];
+  state.aimPose = xr::compose(origin.pose, hand.pointing);
+  if (left && hand.now.pressed[palm_index]) state.status |= XR_HAND_TRACKING_AIM_MENU_PRESSED_BIT_FB;
+  if (hand.native_strength >= 0 && hand.seen == last_) {
+    state.pinchStrengthIndex = hand.native_strength;
+    if (hand.native_pinch.held) state.status |= XR_HAND_TRACKING_AIM_INDEX_PINCHING_BIT_FB;
+    else state.status &= ~XR_HAND_TRACKING_AIM_INDEX_PINCHING_BIT_FB;
+  }
   return true;
 }
 }  // namespace venture::quest_layer
